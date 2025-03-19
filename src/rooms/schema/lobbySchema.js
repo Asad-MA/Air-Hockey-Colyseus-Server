@@ -1,5 +1,5 @@
 import { schema } from "@colyseus/schema";
 
-export const MyRoomState = schema({
+export const lobbyState = schema({
   mySynchronizedProperty: "string"
 })

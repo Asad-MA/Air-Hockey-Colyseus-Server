@@ -1,12 +1,12 @@
 import { Room } from "@colyseus/core";
-import { MyRoomState } from "./schema/MyRoomState.js";
+import { lobbyState } from "./schema/lobbySchema.js";
 
 export class MyRoom extends Room {
   maxClients = 4;
-  state = new MyRoomState();
+  state = new lobbyState();
 
   onCreate (options) {
-
+    console.log(options);
     this.onMessage("type", (client, message) => {
       //
       // handle "type" message.
@@ -16,6 +16,7 @@ export class MyRoom extends Room {
   }
 
   onJoin (client, options) {
+    console.log(client , options);
     console.log(client.sessionId, "joined!");
   }
 

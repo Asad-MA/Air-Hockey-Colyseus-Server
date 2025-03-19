@@ -2,10 +2,13 @@ import config from "@colyseus/tools";
 import { monitor } from "@colyseus/monitor";
 import { playground } from "@colyseus/playground";
 
+import { matchMaker } from "colyseus"; 
+
 /**
  * Import your Room files
  */
 import { MyRoom } from "./rooms/MyRoom.js";
+import { LobbyRoom } from "./rooms/lobbyRoom.js";
 
 export default config({
 
@@ -13,7 +16,14 @@ export default config({
         /**
          * Define your room handlers:
          */
-        gameServer.define('my_room', MyRoom);
+        gameServer.define('LOBBY', LobbyRoom);
+
+        const room = matchMaker.createRoom('LOBBY' , {name: 'LOBBY ROOM'});
+        room.then(r => {
+            console.log("Room: " , r);
+        })
+        .catch(e  => console.log(e.message))
+        
     },
 
     initializeExpress: (app) => {
