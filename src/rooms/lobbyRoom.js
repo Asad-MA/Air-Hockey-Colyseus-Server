@@ -40,7 +40,8 @@ export class LobbyRoom extends Room {
         for (let [sessionId, player] of this.state.p.entries()) {
             if (player.email === auth.email) {
                 console.log(`Player with email ${auth.email} is already in the room.`);
-                client.leave();
+                client.send("error" , 'You are already in the room');
+                client.leave(1000);
                 return;
             }
         }

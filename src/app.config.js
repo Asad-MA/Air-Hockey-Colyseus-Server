@@ -16,7 +16,11 @@ export default config({
     initializeGameServer: (gameServer) => {
         /**
          * Define your room handlers:
-         */
+        
+        */
+
+        gameServer.simulateLatency(5000);
+
         gameServer.define('LOBBY', LobbyRoom);
         gameServer.define('GAME', GameRoom);
 
