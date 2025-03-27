@@ -27,10 +27,12 @@
     "rimraf": "^5.0.0"
   },
   "dependencies": {
+    "@colyseus/auth": "^0.16.4",
     "@colyseus/monitor": "^0.16.0",
     "@colyseus/playground": "^0.16.0",
     "@colyseus/tools": "^0.16.0",
     "@colyseus/ws-transport": "^0.16.0",
+    "axios": "^1.8.4",
     "colyseus": "^0.16.0",
     "express": "^4.18.2",
     "jsonwebtoken": "^9.0.2"

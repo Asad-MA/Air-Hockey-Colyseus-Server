@@ -1,5 +1,15 @@
-import { schema } from "@colyseus/schema";
+import {Schema , MapSchema , type } from "@colyseus/schema";
 
-export const lobbyState = schema({
-  mySynchronizedProperty: "string"
-})
+class Player extends Schema{
+  id =  "string";
+  name = "string";
+  email = "string";
+  // client: any; 
+};
+
+class LobbyState extends  Schema{
+   p = new MapSchema();
+  // p: new MapSchema(),
+};
+
+export { LobbyState , Player };
