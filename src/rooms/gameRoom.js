@@ -6,6 +6,7 @@ export class GameRoom extends Room {
   maxClients = 2;
   state =  new LobbyState();
   playersMeta = [];
+  readyPlayers = new Map();
 
       //Authenticate
       static async onAuth(client , options , context) {
@@ -22,9 +23,27 @@ export class GameRoom extends Room {
     onCreate(options) {
         console.log('Game Room Created: ' , options);
         this.broadcast("welcome" , "Welcome to the game room");
-        // this.onMessage("type", (client, message) => {
+        this.onMessage("gameStart", (client, message) => {
+          this.broadcast("gameStart" , message , {except: client} );
+        });
 
-        // });
+        this.onMessage('ready', (client, data) => {
+            this.state.p.get(client.sessionId).status = "ready";
+            const readyPlayers = [...this.state.p.values()].filter(player => player.status === 'ready');
+            if(readyPlayers.length === this.state.p.size){ 
+              //this.broadcast("ready" , data );
+              readyPlayers[0].client.send('ready' , {message: readyPlayers[1].name + 'is Ready!!!'});
+              readyPlayers[1].client.send('ready' , {message: readyPlayers[0].name + 'is Ready!!!'})
+             }
+            
+        }
+
+        
+        );
+
+        this.onMessage('position' , (client , data) => {
+          this.broadcast('remote_position' , data , {except: client});
+        });
 
     }
 
@@ -41,17 +60,19 @@ export class GameRoom extends Room {
         const player = new Player();
         player.name = auth.name;
         player.id = client.sessionId;
-        player.email = auth.email;        
+        player.email = auth.email;       
+        player.client = client;
+        player.status = "waiting"; 
         this.state.p.set(client.sessionId, player);
 
         console.log(this.state.p.size);
         console.log('Room Locked:' , this.locked);
         console.log(client.sessionId, "joined!");
         if(this.locked){
-          this.state.p.forEach((player) => {
-            this.playersMeta.push({playerId: player.id , name: player.name});
-          });
-          this.broadcast("Players" , this.playersMeta);
+          const PLAYERS = [...this.state.p.values()];
+          // console.log(PLAYERS[1] , PLAYERS[0]);
+          PLAYERS[0].client.send("player_join" , {name: PLAYERS[1].name});
+          PLAYERS[1].client.send("player_join" ,  {name: PLAYERS[0].name});
         }
           
     }

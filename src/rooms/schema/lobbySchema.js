@@ -4,6 +4,7 @@ class Player extends Schema{
   id =  "string";
   name = "string";
   email = "string";
+  status = "string";
   // client: any; 
 };
 
