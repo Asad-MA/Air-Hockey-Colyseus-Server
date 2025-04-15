@@ -70,11 +70,11 @@ export class GameRoom extends Room {
         console.log(client.sessionId, "joined!");
         if(this.locked){
           const PLAYERS = [...this.state.p.values()];
-          // console.log(PLAYERS[1] , PLAYERS[0]);
+           console.log(PLAYERS[1] , PLAYERS[0]);
           PLAYERS[0].client.send("player_join" , {name: PLAYERS[1].name});
           PLAYERS[1].client.send("player_join" ,  {name: PLAYERS[0].name});
         }
-          
+          // this.broadcast("player_join" , {name: player.name});
     }
 
   onLeave (client, consented) {
