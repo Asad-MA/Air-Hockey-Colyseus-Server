@@ -19,7 +19,7 @@ export default config({
         
         */
 
-        gameServer.simulateLatency(300);
+        // gameServer.simulateLatency(150);
 
         gameServer.define('LOBBY', LobbyRoom);
         gameServer.define('GAME', GameRoom);

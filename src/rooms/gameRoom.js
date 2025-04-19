@@ -42,9 +42,21 @@ export class GameRoom extends Room {
         );
 
         this.onMessage('position' , (client , data) => {
-          this.broadcast('remote_position' , data , {except: client});
+          this.broadcast('clientInputs' , data , {except: client});
         });
 
+
+        this.onMessage('puck_data' , (client , data) => {
+          this.broadcast('remote_puck_data' , data );
+        });   
+        
+        // Network Physics Implementation (new)
+
+        this.onMessage('game_state' , (client , data) => {
+          this.broadcast('game_state' , data , {except: client});
+        });
+
+        // End
     }
 
     onJoin(client, options , auth) {
@@ -58,21 +70,25 @@ export class GameRoom extends Room {
 
         // console.log(auth , this.state.p) ;
         const player = new Player();
+        console.log(this.state.p.size);
         player.name = auth.name;
         player.id = client.sessionId;
         player.email = auth.email;       
         player.client = client;
         player.status = "waiting"; 
+        player.isHost = this.state.p.size === 0;
         this.state.p.set(client.sessionId, player);
+        
 
-        console.log(this.state.p.size);
+        
         console.log('Room Locked:' , this.locked);
         console.log(client.sessionId, "joined!");
+        client.send("pre_player_join" , {name: player.name , isHost: player.isHost});
         if(this.locked){
           const PLAYERS = [...this.state.p.values()];
-           console.log(PLAYERS[1] , PLAYERS[0]);
-          PLAYERS[0].client.send("player_join" , {name: PLAYERS[1].name});
-          PLAYERS[1].client.send("player_join" ,  {name: PLAYERS[0].name});
+          //  console.log(PLAYERS[1] , PLAYERS[0]);
+          PLAYERS[0].client.send("player_join" , {name: PLAYERS[1].name , isHost: PLAYERS[1].isHost});
+          PLAYERS[1].client.send("player_join" ,  {name: PLAYERS[0].name , isHost: PLAYERS[0].isHost});
         }
           // this.broadcast("player_join" , {name: player.name});
     }
