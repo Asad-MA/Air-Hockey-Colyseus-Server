@@ -1,10 +1,13 @@
 import { Room } from "@colyseus/core";
 import { LobbyState , Player } from "./schema/lobbySchema.js";
 import { JWT } from "@colyseus/auth";
+import { GameState } from "./schema/gameState.js";
 
 export class GameRoom extends Room {
   maxClients = 2;
+  autoDispose = false;
   state =  new LobbyState();
+  gameState = new GameState();
   playersMeta = [];
   readyPlayers = new Map();
 
@@ -21,7 +24,8 @@ export class GameRoom extends Room {
     
 
     onCreate(options) {
-        console.log('Game Room Created: ' , options);
+        // console.log('Game Room Created: ' , options);
+        console.log('Game State: ' , this.gameState);
         this.broadcast("welcome" , "Welcome to the game room");
         this.onMessage("gameStart", (client, message) => {
           this.broadcast("gameStart" , message , {except: client} );
@@ -44,16 +48,24 @@ export class GameRoom extends Room {
         this.onMessage('position' , (client , data) => {
           this.broadcast('clientInputs' , data , {except: client});
         });
-
-
-        this.onMessage('puck_data' , (client , data) => {
-          this.broadcast('remote_puck_data' , data );
-        });   
-        
+      
         // Network Physics Implementation (new)
 
-        this.onMessage('game_state' , (client , data) => {
-          this.broadcast('game_state' , data , {except: client});
+        this.onMessage('game_state' , (client , gameState) => {
+          this.gameState.player1.x = 10;
+          this.broadcast('game_state' , gameState , {except: client});
+        });
+
+        this.onMessage('Goal' , (client , data) => {
+          this.broadcast('Goal' , data, {except: client} );
+        })
+
+        this.onMessage('pause' , (client , gameState ) => {
+          this.broadcast('pause' , gameState, {except: client} );
+        });
+
+        this.onMessage('resume' , (client , gameState ) => {
+          this.broadcast('resume' , gameState , {except: client});
         });
 
         // End
@@ -82,13 +94,17 @@ export class GameRoom extends Room {
 
         
         console.log('Room Locked:' , this.locked);
+        console.log('Total Players: ' , this.state.p.size);
         console.log(client.sessionId, "joined!");
         client.send("pre_player_join" , {name: player.name , isHost: player.isHost});
         if(this.locked){
-          const PLAYERS = [...this.state.p.values()];
+          setTimeout(()=>{
+            const PLAYERS = [...this.state.p.values()];
           //  console.log(PLAYERS[1] , PLAYERS[0]);
-          PLAYERS[0].client.send("player_join" , {name: PLAYERS[1].name , isHost: PLAYERS[1].isHost});
-          PLAYERS[1].client.send("player_join" ,  {name: PLAYERS[0].name , isHost: PLAYERS[0].isHost});
+            PLAYERS[0].client.send("player_join" , {name: PLAYERS[1].name , isHost: PLAYERS[1].isHost});
+            PLAYERS[1].client.send("player_join" ,  {name: PLAYERS[0].name , isHost: PLAYERS[0].isHost});
+          }, 1000)
+          
         }
           // this.broadcast("player_join" , {name: player.name});
     }
@@ -98,7 +114,7 @@ export class GameRoom extends Room {
   }
 
   onDispose() {
-    console.log("room", this.roomId, "disposing...");
+    console.log("Game room: ", this.roomId, "disposing...");
   }
 
 }

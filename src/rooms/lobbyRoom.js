@@ -65,7 +65,7 @@ export class LobbyRoom extends Room {
             console.log("Creating a new room");
             const room = await matchMaker.createRoom('GAME' , {name: 'GAME ROOM'});
 
-            // console.log(this.state.p);
+            console.log('GAME ROOM IS CREATED: ' , room.roomId);
 
             const player1 = this.state.p.entries().next().value[1].client;
             const player2 = player.client;
