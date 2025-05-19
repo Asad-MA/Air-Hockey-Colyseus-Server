@@ -1,97 +1,102 @@
-import { Room , matchMaker } from "@colyseus/core";
-import { LobbyState , Player } from "./schema/lobbySchema.js";
+import { Room } from "@colyseus/core";
+import { LobbyState, Player } from "./schema/lobbySchema.js";
 import { JWT } from "@colyseus/auth";
-import { StateView } from "@colyseus/schema";
+import { matchMaker } from "colyseus";
+
+import { redisClient } from "../config/redis-connection.js";
 
 export class LobbyRoom extends Room {
     maxClients = 100;
-    state =  new LobbyState();
+    state = new LobbyState();
 
-    //Authenticate
-    static async onAuth(client , options , context) {
-        const userData =  await JWT.verify(context.token);
-        //console.log("userData" , userData);
+    // REDIS
+    async redisConnection() {
+        // Subscribe for Challenge Room
+        const subscriber = redisClient.duplicate();
+        await subscriber.connect();
+
+        await subscriber.subscribe('challenge_accepted', async (message) => {
+            // Handle the incoming notification message
+            console.log('📨 Challenge Accepted:', message);
+
+            // Create Challenge Room
+            const room = await matchMaker.createRoom('CHALLENGE', { name: 'CHALLENGE ROOM' });
+
+            console.log('CHALLENGE ROOM IS CREATED: ', room.roomId);
+
+            // Your logic to process the message, e.g., parse and act
+            const data = JSON.parse(message);
+
+            this.sendRoomIdToPlayerByEmail(data.challenger, room.roomId);
+            this.sendRoomIdToPlayerByEmail(data.accepter, room.roomId);
+
+            // Example: create challenge room or log details
+            if (data.type === 'challenge') {
+                console.log(`Received challenge for: ${data.targetEmail}`);
+                // TODO: send roomId to player via LobbyRoom, etc.
+            }
+        });
+
+    }
+
+
+    // END
+
+
+    // Auth using JWT
+    static async onAuth(client, options, context) {
+        const userData = await JWT.verify(context.token);
         return userData;
     }
 
-
-    // Keeps the player record
-    // Also implements the way where a user joins the room only once
-    
-
     onCreate(options) {
-        //console.log(options);
-        this.onMessage("type", (client, message) => {
 
-           // this.broadcast("type" ,message , {except: client} )
-            //
-            // handle "type" message.
-            //
+        this.redisConnection();
+
+        this.onMessage("ping", (client, data) => {
+            client.send("pong", data);
         });
-
-        this.onMessage('ping', (client, data) => {
-            
-            client.send('pong', data);
-        });
-
     }
 
-   async onJoin(client, options , auth) {
-        for (let [sessionId, player] of this.state.p.entries()) {
-            if (player.email === auth.email) {
-                console.log(`Player with email ${auth.email} is already in the room.`);
-                client.send("error" , 'You are already in the room');
-                client.leave(1000);
-                return;
-            }
+    onJoin(client, options, auth) {
+        // Prevent duplicate connections for same email
+        const existing = Array.from(this.state.p.values()).find(p => p.email === auth.email);
+        if (existing) {
+            client.send("error", "Already connected.");
+            client.leave(1000);
+            return;
         }
 
-        
-
-        console.log( Player) ;
-        const player =  new Player();
+        const player = new Player();
         player.name = auth.name;
         player.id = client.sessionId;
-        player.email = auth.email;     
-        player.client = client;   
+        player.email = auth.email;
+        player.client = client;
+
         this.state.p.set(client.sessionId, player);
 
-        client.send("Player_Data" , auth);
-
-        console.log(this.state.p.size);
-
-        console.log(client.sessionId, "joined!");
-        if(this.state.p.size > 1){
-            console.log("Creating a new room");
-            const room = await matchMaker.createRoom('GAME' , {name: 'GAME ROOM'});
-
-            console.log('GAME ROOM IS CREATED: ' , room.roomId);
-
-            const player1 = this.state.p.entries().next().value[1].client;
-            const player2 = player.client;
-
-            // console.log("Player1: " , player1);
-            // console.log("Player2: " , player2);
-
-            player1.send("match_found" , room.roomId);
-            player2.send("match_found" , room.roomId);
-            
-        }
+        client.send("Player_Data", auth);
+        console.log(`Player joined: ${auth.email}`);
     }
 
-
-
-    onLeave(client, consented) {
-        console.log(client.sessionId, "left the Lobby Room!");
-        if(this.state.p.has(client.sessionId))
-            this.state.p.delete(client.sessionId);
+    onLeave(client) {
+        console.log(`${client.sessionId} left Lobby`);
+        this.state.p.delete(client.sessionId);
     }
 
     onDispose() {
-        console.log("room", this.roomId, "disposing...");
+        console.log(`LobbyRoom ${this.roomId} disposed`);
     }
 
-  
-    
-
+    // ✅ Call this method from outside to send roomId to a player by email
+    sendRoomIdToPlayerByEmail(email, roomId) {
+        const player = Array.from(this.state.p.values()).find(p => p.email === email);
+        if (player) {
+            player.client.send("challenge_room", { roomId });
+            console.log(`Sent challenge roomId to ${email}`);
+            return true;
+        }
+        console.log(`Player with email ${email} not found in Lobby`);
+        return false;
+    }
 }

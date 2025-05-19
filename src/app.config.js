@@ -2,18 +2,22 @@ import config from "@colyseus/tools";
 // import { auth } from "@colyseus/auth";
 import { monitor } from "@colyseus/monitor";
 import { playground } from "@colyseus/playground";
+import { redisClient, connectRedis } from "./config/redis-connection.js";
+import Database from "./config/db.js";
 
-import { matchMaker } from "colyseus"; 
+import { matchMaker } from "colyseus";
 
 /**
  * Import your Room files
  */
 import { GameRoom } from "./rooms/gameRoom.js";
 import { LobbyRoom } from "./rooms/lobbyRoom.js";
+import { ChallengeRoom } from "./rooms/challengeRoom.js";
+import { MatchMakingRoom } from "./rooms/matchmakingQueue.js";
 
 export default config({
 
-    initializeGameServer: (gameServer) => {
+    initializeGameServer: async (gameServer) => {
         /**
          * Define your room handlers:
         
@@ -23,16 +27,15 @@ export default config({
 
         gameServer.define('LOBBY', LobbyRoom);
         gameServer.define('GAME', GameRoom);
+        gameServer.define('CHALLENGE', ChallengeRoom);
+        gameServer.define('MATCH_MAKING_QUEUE', MatchMakingRoom);
 
-        // const room = matchMaker.createRoom('LOBBY' , {name: 'LOBBY ROOM'});
-        // room.then(r => {
-        //     console.log("Room: " , r);
-        // })
-        // .catch(e  => console.log(e.message))
         
+
     },
 
     initializeExpress: (app) => {
+        connectRedis();
 
         // app.use(auth.prefix, auth.routes());
 

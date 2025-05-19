@@ -2,6 +2,7 @@ import {Schema , MapSchema , type } from "@colyseus/schema";
 
 class Player extends Schema{
   id =  "string";
+  userId = "string";
   name = "string";
   email = "string";
   status = "string";
