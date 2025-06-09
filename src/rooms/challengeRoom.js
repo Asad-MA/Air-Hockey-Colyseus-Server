@@ -6,6 +6,8 @@ import { BaseRoom } from "./baseRoom.js";
 
 // Importing models
 import game from "../models/game.js";
+// Assuming you have a GameRecord model imported
+import gameRecord from "../models/gameRecord.js";
 
 export class ChallengeRoom extends BaseRoom {
   maxClients = 2;
@@ -16,7 +18,7 @@ export class ChallengeRoom extends BaseRoom {
   Host = null;
 
   timer = null;
-  matchDuration = 1 * 60 * 1000; // 3 minutes
+  matchDuration = 0.6 * 60 * 1000; // 3 minutes
   goalCount = new Map();
 
   onCreate(options) {
@@ -51,7 +53,7 @@ export class ChallengeRoom extends BaseRoom {
         readyPlayers[1].client.send('ready', { message: readyPlayers[0].name + 'is Ready!!!' });
 
         // Populate Game Data
-        const gameData = await game.create({ gameMode: 'challenge', timeLimit: '10' });
+        const gameData = await game.create({ gameMode: 'PVP', timeLimit: '10' , type: 'challenge' });
 
         this.gameId = gameData._id;
 
@@ -159,8 +161,36 @@ export class ChallengeRoom extends BaseRoom {
     else if (goals2 > goals1) winner = p2.name;
     else winner = "Draw";
 
+    // Update game status to finished
+    game.findByIdAndUpdate(this.gameId, {
+      status: 'finished',
+      endReason: 'time_up',
+      updatedAt: new Date(),
+    })
+      .then(() => {
+        console.log("Game status updated successfully.");
+      })
+      .catch((error) => {
+        console.error("Error updating game status:", error);
+      });
+
+
+    // Save game record to database
+    this.saveGameRecord({
+      gameID: this.gameId,
+      players: [
+        { user: p1.userId, score: goals1 , coinsEarned: 100 },
+        { user: p2.userId, score: goals2 , coinsEarned: 100 }
+      ],
+      winner: winner === "Draw" ? null : (winner === p1.name ? p1.userId : p2.userId),
+      startTime: new Date(),
+      endTime: new Date(),
+    });
+
     this.broadcast("game_over", {
       reason: "time_up",
+      p1: p1.userId,
+      p2: p2.userId,
       scores: {
         [p1.name]: goals1,
         [p2.name]: goals2,
@@ -169,11 +199,23 @@ export class ChallengeRoom extends BaseRoom {
     });
 
     this.lock(); // Prevent further joins
-    setTimeout(() => this.disconnect(), 5000); // Cleanup room
+    // setTimeout(() => this.disconnect(), 5000); // Cleanup room
   }
 
   onDispose() {
     // Optionally notify Redis to clean challenge state
     console.log("ChallengeRoom disposed:", this.roomId);
+  }
+
+  saveGameRecord(record) {
+    
+
+    gameRecord.create(record)
+      .then(() => {
+        console.log("Game record saved successfully.");
+      })
+      .catch((error) => {
+        console.error("Error saving game record:", error);
+      });
   }
 }
