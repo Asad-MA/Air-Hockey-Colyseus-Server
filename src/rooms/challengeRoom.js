@@ -4,6 +4,8 @@ import { JWT } from "@colyseus/auth";
 import { GameState } from "./schema/gameState.js";
 import { BaseRoom } from "./baseRoom.js";
 
+import user from "../models/user.js";
+import gameSetting from "../models/gameSettings.js";
 // Importing models
 import game from "../models/game.js";
 // Assuming you have a GameRecord model imported
@@ -21,7 +23,15 @@ export class ChallengeRoom extends BaseRoom {
   matchDuration = 0.6 * 60 * 1000; // 3 minutes
   goalCount = new Map();
 
-  onCreate(options) {
+  async onCreate(options) {
+
+    this.gameSettings = await gameSetting.findById('685469d874509929e57f323c');
+    console.log('Game Settings', this.gameSettings);
+    this.ENTRY_FEE = this.gameSettings.entryFee;
+    this.matchDuration = this.gameSettings.timeLimit * 60 * 1000// 3 minutes
+
+    this.rewardMultiplier = this.gameSettings.rewardMultiplier
+
     this.state = new LobbyState();
     this.gameState = new GameState();
     this.challenger = options.challenger;
@@ -53,7 +63,7 @@ export class ChallengeRoom extends BaseRoom {
         readyPlayers[1].client.send('ready', { message: readyPlayers[0].name + 'is Ready!!!' });
 
         // Populate Game Data
-        const gameData = await game.create({ gameMode: 'PVP', timeLimit: '10' , type: 'challenge' });
+        const gameData = await game.create({ gameMode: 'PVP', timeLimit: '10', type: 'challenge' });
 
         this.gameId = gameData._id;
 
@@ -83,11 +93,11 @@ export class ChallengeRoom extends BaseRoom {
     });
 
     this.onMessage('Goal', (client, data) => {
-      if(data.goal == 'goal-top'){
+      if (data.goal == 'goal-top') {
         const current = this.goalCount.get(client.sessionId) || 0;
         this.goalCount.set(client.sessionId, current + 1);
       }
-      if(data.goal == 'goal-bottom'){
+      if (data.goal == 'goal-bottom') {
         const player = [...this.state.p.values()].filter(player => player.isHost == false);
         const current = this.goalCount.get(player[0].id) || 0;
         this.goalCount.set(player[0].id, current + 1);
@@ -137,7 +147,7 @@ export class ChallengeRoom extends BaseRoom {
   }
 
 
-    startMatchTimer() {
+  startMatchTimer() {
     const matchEndTime = Date.now() + this.matchDuration;
 
     this.timer = setInterval(() => {
@@ -156,31 +166,47 @@ export class ChallengeRoom extends BaseRoom {
     const goals1 = this.goalCount.get(p1.id) || 0;
     const goals2 = this.goalCount.get(p2.id) || 0;
 
+    let earnedCoins1 = 0;
+    let earnedCoins2 = 0; 
+
     let winner;
-    if (goals1 > goals2) winner = p1.name;
-    else if (goals2 > goals1) winner = p2.name;
-    else winner = "Draw";
+    if (goals1 > goals2){
+       winner = p1.name;
+       earnedCoins1 = this.ENTRY_FEE;
+       earnedCoins2 = 0;
+       this.doTransaction(p1.userId , 'ADD');
+       this.doTransaction(p2.userId , 'DEDUCT');
+    }
+    else if (goals2 > goals1) {
+      winner = p2.name;
+      earnedCoins1 = 0;
+      earnedCoins2 = this.ENTRY_FEE;
+      this.doTransaction(p2.userId , 'ADD');
+      this.doTransaction(p1.userId , 'DEDUCT');
+    }
+    else{ 
+      winner = "Draw";
+    }
 
     // Update game status to finished
-    game.findByIdAndUpdate(this.gameId, {
-      status: 'finished',
-      endReason: 'time_up',
-      updatedAt: new Date(),
-    })
-      .then(() => {
-        console.log("Game status updated successfully.");
-      })
-      .catch((error) => {
-        console.error("Error updating game status:", error);
-      });
-
+        game.findByIdAndUpdate(this.gameId, {
+          status: 'finished',
+          endReason: 'time_up',
+          updatedAt: new Date(),
+        })
+          .then(() => {
+            console.log("Game status updated successfully.");
+          })
+          .catch((error) => {
+            console.error("Error updating game status:", error);
+          });
 
     // Save game record to database
     this.saveGameRecord({
       gameID: this.gameId,
       players: [
-        { user: p1.userId, score: goals1 , coinsEarned: 100 },
-        { user: p2.userId, score: goals2 , coinsEarned: 100 }
+        { user: p1.userId, score: goals1 , coinsEarned: earnedCoins1 },
+        { user: p2.userId, score: goals2, coinsEarned: earnedCoins2 },
       ],
       winner: winner === "Draw" ? null : (winner === p1.name ? p1.userId : p2.userId),
       startTime: new Date(),
@@ -189,8 +215,6 @@ export class ChallengeRoom extends BaseRoom {
 
     this.broadcast("game_over", {
       reason: "time_up",
-      p1: p1.userId,
-      p2: p2.userId,
       scores: {
         [p1.name]: goals1,
         [p2.name]: goals2,
@@ -202,13 +226,43 @@ export class ChallengeRoom extends BaseRoom {
     // setTimeout(() => this.disconnect(), 5000); // Cleanup room
   }
 
+  doTransaction(playerId, transaction) {
+    // Implement transaction logic here
+    switch(transaction){
+      case 'ADD':
+      user.findByIdAndUpdate(playerId, { $inc: { coins: (this.ENTRY_FEE * this.rewardMultiplier) } })
+        .then(() => {
+          console.log(`Coins added to player ${playerId}`);
+        })
+        .catch((error) => {
+          console.error("Error adding coins:", error);
+        });
+      break;
+      case 'DEDUCT':
+      // Deduct coins from the player
+      user.findByIdAndUpdate(playerId, { $inc: { coins: -this.ENTRY_FEE } })
+        .then(() => {
+          console.log(`Coins deducted from player ${playerId}`);
+        })
+        .catch((error) => {
+          console.error("Error deducting coins:", error);
+        });
+      
+      break;
+    }
+
+
+    // For example, deducting coins from the player
+    console.log(`Transaction for ${playerId}:`, transaction);
+  }
+
   onDispose() {
     // Optionally notify Redis to clean challenge state
     console.log("ChallengeRoom disposed:", this.roomId);
   }
 
   saveGameRecord(record) {
-    
+
 
     gameRecord.create(record)
       .then(() => {
@@ -218,4 +272,67 @@ export class ChallengeRoom extends BaseRoom {
         console.error("Error saving game record:", error);
       });
   }
+
+
+ async onLeave(client) {
+    console.log(`${client.sessionId} left the room`);
+
+    const leaver = this.state.p.get(client.sessionId);
+    this.state.p.delete(client.sessionId); // Always remove the leaver first
+
+    // If game hasn't started or only 1 player in room, do nothing further
+    if (this.state.p.size < 1 || !leaver) {
+        console.log("Safe exit: Only one player or player not tracked.");
+        return;
+    }
+
+    // One player remains → auto win
+    const [remaining] = [...this.state.p.values()];
+
+    const leaverGoals = this.goalCount.get(leaver.id) || 0;
+    const remainingGoals = this.goalCount.get(remaining.id) || 0;
+
+    const winner = remaining.name;
+    const earnedCoinsWinner = this.ENTRY_FEE;
+    const earnedCoinsLeaver = 0;
+
+    try {
+        await this.doTransaction(remaining.userId, 'ADD');
+        await this.doTransaction(leaver.userId, 'DEDUCT');
+
+        await game.findByIdAndUpdate(this.gameId, {
+            status: 'finished',
+            endReason: 'player_left',
+            updatedAt: new Date(),
+        });
+
+        await this.saveGameRecord({
+            gameID: this.gameId,
+            players: [
+                { user: remaining.userId, score: remainingGoals, coinsEarned: earnedCoinsWinner },
+                { user: leaver.userId, score: leaverGoals, coinsEarned: earnedCoinsLeaver },
+            ],
+            winner: remaining.userId,
+            startTime: new Date(),
+            endTime: new Date(),
+        });
+
+        this.broadcast("game_over", {
+            reason: "player_left",
+            scores: {
+                [remaining.name]: remainingGoals,
+                [leaver.name]: leaverGoals,
+            },
+            winner,
+        });
+
+    } catch (error) {
+        console.error("Error during player leave processing:", error);
+    }
+
+    this.lock();        // Prevent others from joining
+    this.disconnect();  // Close room
+}
+
+
 }

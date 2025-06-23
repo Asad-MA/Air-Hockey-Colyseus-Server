@@ -30,7 +30,7 @@ export default config({
         gameServer.define('CHALLENGE', ChallengeRoom);
         gameServer.define('MATCH_MAKING_QUEUE', MatchMakingRoom);
 
-        
+
 
     },
 
@@ -46,6 +46,15 @@ export default config({
         app.get("/hello_world", (req, res) => {
             res.send("It's time to kick ass and chew bubblegum!");
         });
+
+        app.get("/monitor/health", (req, res) => {
+            res.status(200).json({
+                status: 'ok',
+                service: 'Game Server', // Change per service
+                uptime: process.uptime(),
+                timestamp: new Date(),
+            });
+        })
 
         /**
          * Use @colyseus/playground

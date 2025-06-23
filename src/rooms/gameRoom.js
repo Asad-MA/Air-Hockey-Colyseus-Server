@@ -6,13 +6,19 @@ import { GameState } from "./schema/gameState.js";
 import { BaseRoom } from "./baseRoom.js";
 
 import user from "../models/user.js";
+import gameSetting from "../models/gameSettings.js";
 
 // Importing models
 import game from "../models/game.js";
 // Assuming you have a GameRecord model imported
 import gameRecord from "../models/gameRecord.js";
 
+// const setting = await gameSetting.findOne();
+// console.log(setting);
+
 export class GameRoom extends BaseRoom {
+  
+  
   maxClients = 2;
   autoDispose = false;
   playersMeta = [];
@@ -30,8 +36,13 @@ export class GameRoom extends BaseRoom {
   // Also implements the way where a user joins the room only once
 
 
-  onCreate(options) {
-
+  async onCreate(options) {
+    this.gameSettings =  await gameSetting.findById('685469d874509929e57f323c');
+    console.log('Game Settings' , this.gameSettings);
+    this.ENTRY_FEE = this.gameSettings.entryFee;
+    this.matchDuration = this.gameSettings.timeLimit * 60 * 1000// 3 minutes
+    
+    this.rewardMultiplier = this.gameSettings.rewardMultiplier
     this.state = new LobbyState();
     this.gameState = new GameState();
     this.challenger = options.challenger;
@@ -216,7 +227,7 @@ onJoin(client, options, auth) {
     // Implement transaction logic here
     switch(transaction){
       case 'ADD':
-      user.findByIdAndUpdate(playerId, { $inc: { coins: this.ENTRY_FEE } })
+      user.findByIdAndUpdate(playerId, { $inc: { coins: (this.ENTRY_FEE * this.rewardMultiplier) } })
         .then(() => {
           console.log(`Coins added to player ${playerId}`);
         })
@@ -246,6 +257,68 @@ onJoin(client, options, auth) {
     // Optionally notify Redis to clean challenge state
     console.log("ChallengeRoom disposed:", this.roomId);
   }
+
+async onLeave(client) {
+    console.log(`${client.sessionId} left the room`);
+
+    const leaver = this.state.p.get(client.sessionId);
+    this.state.p.delete(client.sessionId); // Always remove the leaver first
+
+    // If game hasn't started or only 1 player in room, do nothing further
+    if (this.state.p.size < 1 || !leaver) {
+        console.log("Safe exit: Only one player or player not tracked.");
+        return;
+    }
+
+    // One player remains → auto win
+    const [remaining] = [...this.state.p.values()];
+
+    const leaverGoals = this.goalCount.get(leaver.id) || 0;
+    const remainingGoals = this.goalCount.get(remaining.id) || 0;
+
+    const winner = remaining.name;
+    const earnedCoinsWinner = this.ENTRY_FEE;
+    const earnedCoinsLeaver = 0;
+
+    try {
+        await this.doTransaction(remaining.userId, 'ADD');
+        await this.doTransaction(leaver.userId, 'DEDUCT');
+
+        await game.findByIdAndUpdate(this.gameId, {
+            status: 'finished',
+            endReason: 'player_left',
+            updatedAt: new Date(),
+        });
+
+        await this.saveGameRecord({
+            gameID: this.gameId,
+            players: [
+                { user: remaining.userId, score: remainingGoals, coinsEarned: earnedCoinsWinner },
+                { user: leaver.userId, score: leaverGoals, coinsEarned: earnedCoinsLeaver },
+            ],
+            winner: remaining.userId,
+            startTime: new Date(),
+            endTime: new Date(),
+        });
+
+        this.broadcast("game_over", {
+            reason: "player_left",
+            scores: {
+                [remaining.name]: remainingGoals,
+                [leaver.name]: leaverGoals,
+            },
+            winner,
+        });
+
+    } catch (error) {
+        console.error("Error during player leave processing:", error);
+    }
+
+    this.lock();        // Prevent others from joining
+    this.disconnect();  // Close room
+}
+
+
 
   saveGameRecord(record) {
       
