@@ -10,7 +10,15 @@ const redisClient = createClient({
     }
 });
 
-redisClient.on('error', (err) => console.log('Redis Client Error', err));
+redisClient.on('error', (err) =>{
+    if (err.code === 'ECONNREFUSED') {
+        console.error('Redis connection refused. Please check your Redis server.');
+    } else if (err.code === 'ENOTFOUND') {
+        console.error('Redis server not found. Please check the host and port.');  
+    }
+    console.log('Redis Client Error', err.message);
+    // connectRedis();
+} )
 
 // Connect Redis client
 async function connectRedis() {

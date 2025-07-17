@@ -13,6 +13,8 @@ import game from "../models/game.js";
 // Assuming you have a GameRecord model imported
 import gameRecord from "../models/gameRecord.js";
 
+// Importing Physics
+import { ArcadePhysics } from "arcade-physics";
 // const setting = await gameSetting.findOne();
 // console.log(setting);
 

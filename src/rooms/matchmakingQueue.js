@@ -91,7 +91,7 @@ export class MatchMakingRoom extends Room {
         console.log(client.sessionId, "joined!");
         if (this.state.p.size > 1) {
             console.log("Creating a new room");
-            const room = await matchMaker.createRoom('GAME', { name: 'GAME ROOM' });
+            const room = await matchMaker.createRoom('AUTHENTICATED_GAME', { name: 'GAME ROOM' });
 
             console.log('GAME ROOM IS CREATED: ', room.roomId);
 
