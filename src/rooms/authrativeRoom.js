@@ -33,7 +33,7 @@ export class AuthorativeRoom extends BaseRoom {
     ENTRY_FEE = 200; // Example entry fee for the game
 
     timer = null;
-    matchDuration = 0.6 * 60 * 1000; // 3 minutes
+    matchDuration = 1 * 60 * 1000; // 3 minutes
     goalCount = new Map();
 
 
@@ -56,7 +56,7 @@ export class AuthorativeRoom extends BaseRoom {
         this.puck.setAllowRotation();
         this.puck.setMaxVelocity(1000 , 1000);
         this.puck.setCollideWorldBounds(true);
-        this.puck.setVelocity(900 , 900);
+        this.puck.setVelocity(100 , 100);
     }
 
 
@@ -181,8 +181,8 @@ export class AuthorativeRoom extends BaseRoom {
             puck: {
                 x: this.puck.x,
                 y: this.puck.y,
-                velocityX: this.puck.velocity.x,
-                velocityY: this.puck.velocity.y
+                vx: this.puck.velocity.x,
+                vy: this.puck.velocity.y
             },
             timestamp: Date.now(),
             players: [...this.state.p.values()].map(player => ({
@@ -200,11 +200,12 @@ export class AuthorativeRoom extends BaseRoom {
     startMatchTimer() {
         this.initPhysics();
         const matchEndTime = Date.now() + this.matchDuration;
-        this.gameLoopTimer = setInterval(() => { this.gameLoop()}, 1000 / 60); // 60 FPS game loop
+        this.gameLoopTimer = setInterval(() => { this.gameLoop()}, 1000 / 40); // 60 FPS game loop
         this.timer = setInterval(() => {
             const remaining = matchEndTime - Date.now();
             if (remaining <= 0) {
                 clearInterval(this.timer);
+                clearInterval(this.gameLoopTimer);
                 this.endGameDueToTimeout();
             } else {
                 this.broadcast("match_timer", { remaining });
