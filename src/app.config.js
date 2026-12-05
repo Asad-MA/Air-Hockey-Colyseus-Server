@@ -1,4 +1,5 @@
 import config from "@colyseus/tools";
+import cors from "cors";
 // import { auth } from "@colyseus/auth";
 import { monitor } from "@colyseus/monitor";
 import { playground } from "@colyseus/playground";
@@ -38,6 +39,8 @@ export default config({
     },
 
     initializeExpress: (app) => {
+        app.use(cors({ origin: true, credentials: true }));
+
         // connectRedis();
 
         // app.use(auth.prefix, auth.routes());

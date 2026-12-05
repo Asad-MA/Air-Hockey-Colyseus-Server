@@ -2,6 +2,13 @@ import mongoose from "mongoose";
 import dotenv from "dotenv";
 import path from "path";
 
+import dns from "node:dns";
+
+// Fix Node.js DNS resolution for MongoDB Atlas
+dns.setServers(["8.8.8.8", "8.8.4.4"]);
+
+// Load environment variables
+// dotenv.config({ path: path.join("./config/", ".env") });
 
 // dotenv.config({ path: path.join("./config/", ".env") });
 

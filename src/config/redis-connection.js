@@ -1,14 +1,12 @@
 import { createClient } from 'redis';
 
-// Create and configure Redis client
-const redisClient = createClient({
-    username: 'default',
-    password: 'kewM6kZ2drUhN5QAw3GI6wOtFfeaCj2j',
-    socket: {
-        host: 'redis-19697.c330.asia-south1-1.gce.redns.redis-cloud.com',
-        port: 19697
-    }
-});
+const redisUrl = process.env.REDIS_URL;
+
+if (!redisUrl) {
+    throw new Error('REDIS_URL is required. Set it in the server environment.');
+}
+
+const redisClient = createClient({ url: redisUrl });
 
 redisClient.on('error', (err) =>{
     if (err.code === 'ECONNREFUSED') {
@@ -16,9 +14,8 @@ redisClient.on('error', (err) =>{
     } else if (err.code === 'ENOTFOUND') {
         console.error('Redis server not found. Please check the host and port.');  
     }
-    console.log('Redis Client Error', err.message);
-    // connectRedis();
-} )
+    console.error('Redis Client Error:', err);
+});
 
 // Connect Redis client
 async function connectRedis() {
