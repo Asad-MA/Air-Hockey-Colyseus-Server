@@ -109,4 +109,75 @@ describe("AirHockeyPhysics", () => {
       assert.ok(p.x > 0 && p.x < TABLE.W && p.y > -TABLE.PUCK_R && p.y < TABLE.H + TABLE.PUCK_R);
     }
   });
+
+  it("stepPaddles moves paddles but never the puck", () => {
+    const sim = new AirHockeyPhysics();
+    sim.puck.vx = 300;
+    sim.setPaddleTarget("host", 100, 700);
+    for (let i = 0; i < 30; i++) sim.stepPaddles(DT);
+    assert.strictEqual(sim.puck.x, TABLE.W / 2);
+    assert.ok(Math.abs(sim.paddles.host.x - 100) < 1e-6);
+  });
+
+  it("client reconciliation: loadState + input replay equals the continuous simulation", () => {
+    // "server" runs N ticks with inputs; "client" snapshots at tick K, then replays K+1..N
+    const inputs = [];
+    for (let i = 0; i < 240; i++) {
+      inputs.push({
+        host: { x: 253 + 150 * Math.sin(i / 17), y: 700 - 120 * Math.abs(Math.sin(i / 23)) },
+        guest: { x: 253 + 120 * Math.cos(i / 19), y: 150 + 60 * Math.sin(i / 29) },
+      });
+    }
+    const tick = (sim, i) => {
+      sim.setPaddleTarget("host", inputs[i].host.x, inputs[i].host.y);
+      sim.setPaddleTarget("guest", inputs[i].guest.x, inputs[i].guest.y);
+      sim.step(DT);
+    };
+    const server = new AirHockeyPhysics();
+    server.puck.vx = 250; server.puck.vy = -420;
+    let snap = null;
+    const K = 100;
+    for (let i = 0; i < 240; i++) {
+      tick(server, i);
+      if (i === K) snap = server.getState();
+    }
+    const client = new AirHockeyPhysics();
+    client.loadState(snap);
+    for (let i = K + 1; i < 240; i++) tick(client, i);
+    assert.deepStrictEqual(client.getState(), server.getState());
+  });
+
+  it("a puck pinned between paddle and end wall slides out instead of sinking into the paddle", () => {
+    const sim = new AirHockeyPhysics();
+    sim.puck.x = 120; sim.puck.y = TABLE.H - TABLE.WALL - TABLE.PUCK_R; // resting on the bottom wall
+    const b = paddleBounds("host");
+    sim.paddles.host.x = sim.paddles.host.tx = 125;
+    sim.paddles.host.y = sim.paddles.host.ty = b.maxY - 20;
+    sim.setPaddleTarget("host", 125, b.maxY);
+    for (let i = 0; i < 30; i++) sim.step(DT);
+    const p = sim.paddles.host;
+    const d = Math.hypot(sim.puck.x - p.x, sim.puck.y - p.y);
+    assert.ok(d >= TABLE.PUCK_R + TABLE.PADDLE_R - 1, "puck must not stay inside the paddle (distance " + d.toFixed(1) + ")");
+  });
+
+  it("soak with an aggressive paddle: puck never stays deeply inside it", () => {
+    const sim = new AirHockeyPhysics();
+    let seed = 7;
+    const rnd = () => (seed = (seed * 1664525 + 1013904223) % 4294967296) / 4294967296;
+    let worst = 0;
+    for (let i = 0; i < 60 * 180; i++) {
+      if (i % 6 === 0) {
+        sim.setPaddleTarget("host", sim.puck.x + (rnd() - 0.5) * 60, sim.puck.y + (rnd() - 0.2) * 80);
+        // (both paddles squeezing one puck against the same wall is a degenerate pinch – tested separately)
+        sim.setPaddleTarget("guest", 253, 80);
+      }
+      if (sim.step(DT)) sim.reset();
+      for (const side of ["host", "guest"]) {
+        const p = sim.paddles[side];
+        const depth = TABLE.PUCK_R + TABLE.PADDLE_R - Math.hypot(sim.puck.x - p.x, sim.puck.y - p.y);
+        if (depth > worst) worst = depth;
+      }
+    }
+    assert.ok(worst < 12, "worst overlap " + worst.toFixed(1));
+  });
 });
