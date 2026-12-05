@@ -6,11 +6,11 @@ import gameSetting from "../models/gameSettings.js";
 import game from "../models/game.js";
 import gameRecord from "../models/gameRecord.js";
 
-import { AirHockeyPhysics, TABLE, paddleBounds } from "../game/airHockeyPhysics.js";
+import { AirHockeyPhysics, PHYSICS_VERSION, TABLE } from "../game/airHockeyPhysics.js";
 
 const SIM_HZ = 60;
 const STEP = 1 / SIM_HZ;
-const SNAPSHOT_EVERY = 2;          // 60Hz sim -> 30Hz snapshots
+const MAX_INPUT_QUEUE = 4;         // inputs are consumed 1 per tick; if a client gets this far ahead, skip to newest
 const COUNTDOWN_MS = 3000;
 const GOAL_PAUSE_MS = 2000;
 const LOAD_TIMEOUT_MS = 15000;
@@ -18,13 +18,17 @@ const WAIT_FOR_OPPONENT_MS = 60000;
 const HIT_EVENT_MIN_GAP_MS = 60;
 const SETTINGS_ID = "685469d874509929e57f323c";
 
-const round1 = (n) => Math.round(n * 10) / 10;
+const round1 = (n) => Math.round(n * 100) / 100;
 
 /**
  * Server-authoritative air hockey match.
  *
  * The server owns puck, paddles, score, clock and goal detection.
- * Clients only send paddle *targets* ("input") and render snapshots.
+ * Clients PREDICT with the very same physics module (instant response) and send
+ * one paddle input per tick. The server consumes exactly one input per player
+ * per tick and acknowledges the last one it applied (`ack`) in every snapshot,
+ * so the client can rewind to the server state and replay its still-pending
+ * inputs (classic server reconciliation).
  * Every client always sees itself at the bottom of the table; the server
  * mirrors coordinates for the guest so the client needs no flipping logic.
  *
@@ -55,13 +59,15 @@ export class AuthorativeRoom extends BaseRoom {
     this.seats = {};          // side -> { client, name, userId }
     this.ready = new Set();
     this.loaded = new Set();
-    this.lastInputSeq = new Map();
+    this.inputQueues = { host: [], guest: [] };
+    this.lastQueuedSeq = { host: -1, guest: -1 };
+    this.lastAck = { host: -1, guest: -1 };
     this.lastHitAt = { p: 0, w: 0 };
     this.settled = false;
 
     this.sim = new AirHockeyPhysics({
-      puckMaxSpeed: this.puckMaxSpeed,
-      puckDrag: this.puckDrag,
+      ...(this.puckMaxSpeed ? { puckMaxSpeed: this.puckMaxSpeed } : {}),
+      ...(typeof this.puckDrag === "number" ? { puckDrag: this.puckDrag } : {}),
     });
 
     this.onMessage("ready", (client) => this.onClientReady(client));
@@ -177,14 +183,18 @@ export class AuthorativeRoom extends BaseRoom {
     this.epoch++;
     this.countdownEnd = Date.now() + COUNTDOWN_MS;
     this.startedAt = new Date();
+    this.clearInputs();
     this.broadcast("game_start", {
       countdown: COUNTDOWN_MS,
-      config: {
-        table: TABLE,
-        paddleBounds: paddleBounds("host"), // mirrored for the guest by the client
-        snapshotHz: SIM_HZ / SNAPSHOT_EVERY,
-      },
+      epoch: this.epoch,
+      // the client builds its prediction sim from exactly these parameters
+      physics: { version: PHYSICS_VERSION, cfg: this.sim.cfg },
     });
+  }
+
+  clearInputs() {
+    this.inputQueues.host.length = 0;
+    this.inputQueues.guest.length = 0;
   }
 
   /* ───────────────────────── input ───────────────────────── */
@@ -192,18 +202,29 @@ export class AuthorativeRoom extends BaseRoom {
   onInput(client, data) {
     const side = this.sideOf.get(client.sessionId);
     if (!side || !data) return;
-    if (this.phase === "over" || this.phase === "waiting" || this.phase === "loading") return;
-
-    const seq = Number(data.seq);
-    if (Number.isFinite(seq)) {
-      if (seq <= (this.lastInputSeq.get(client.sessionId) ?? -1)) return; // stale / reordered
-      this.lastInputSeq.set(client.sessionId, seq);
-    }
-
+    if (this.phase !== "countdown" && this.phase !== "playing" && this.phase !== "goal") return;
+    if (data.e !== this.epoch) return;                 // sent before the latest reset
+    const { seq } = data;
     let { x, y } = data;
-    if (typeof x !== "number" || typeof y !== "number") return;
+    if (!Number.isInteger(seq) || seq <= this.lastQueuedSeq[side]) return; // stale / reordered
+    if (typeof x !== "number" || typeof y !== "number" || !Number.isFinite(x + y)) return;
+    this.lastQueuedSeq[side] = seq;
     if (side === "guest") { x = TABLE.W - x; y = TABLE.H - y; } // client view -> host view
-    this.sim.setPaddleTarget(side, x, y);
+    const q = this.inputQueues[side];
+    q.push({ seq, x, y });
+    if (q.length > 30) q.shift();
+  }
+
+  /** Apply exactly one queued input per player for this tick (latest only if a client runs far ahead). */
+  consumeInputs() {
+    for (const side of ["host", "guest"]) {
+      const q = this.inputQueues[side];
+      if (!q.length) continue;
+      if (q.length > MAX_INPUT_QUEUE) q.splice(0, q.length - 1);
+      const inp = q.shift();
+      this.sim.setPaddleTarget(side, inp.x, inp.y);
+      this.lastAck[side] = inp.seq;
+    }
   }
 
   /* ───────────────────────── main loop ───────────────────────── */
@@ -221,26 +242,26 @@ export class AuthorativeRoom extends BaseRoom {
     if (this.phase === "goal" && now >= this.goalResumeAt) {
       this.matchEnd += GOAL_PAUSE_MS;      // goal celebration does not eat match time
       this.sim.reset();
+      this.clearInputs();
       this.epoch++;
       this.phase = "playing";
       this.sendEach((side) => ({ epoch: this.epoch, scores: this.scoresFor(side) }), "reset");
     }
 
-    while (this.acc >= STEP) {
+    const active = this.phase === "countdown" || this.phase === "playing" || this.phase === "goal";
+    while (active && this.acc >= STEP) {
       this.acc -= STEP;
       this.tick++;
+      this.consumeInputs();
       if (this.phase === "playing") {
         const scorer = this.sim.step(STEP);
         if (scorer) { this.onGoal(scorer, now); break; }
-      } else if (this.phase === "countdown" || this.phase === "goal") {
-        // keep paddles following input so players can position themselves
-        this.sim.paddles.host.vx = this.sim.paddles.host.vy = 0;
-        this.sim.paddles.guest.vx = this.sim.paddles.guest.vy = 0;
+      } else {
+        this.sim.stepPaddles(STEP); // countdown / goal pause: paddles keep moving, puck stays
       }
-      if (this.tick % SNAPSHOT_EVERY === 0 && this.phase !== "waiting" && this.phase !== "loading" && this.phase !== "over") {
-        this.sendSnapshots(now);
-      }
+      this.sendSnapshots(now);
     }
+    if (!active) this.acc = 0;
 
     if (this.phase === "playing") {
       const remaining = this.matchEnd - now;
@@ -279,15 +300,14 @@ export class AuthorativeRoom extends BaseRoom {
       const mx = (x) => round1(mirror ? TABLE.W - x : x);
       const my = (y) => round1(mirror ? TABLE.H - y : y);
       const sgn = mirror ? -1 : 1;
-      const me = paddles[side];
-      const opp = paddles[side === "host" ? "guest" : "host"];
+      const st = (o) => ({ x: mx(o.x), y: my(o.y), vx: round1(o.vx * sgn), vy: round1(o.vy * sgn) });
       return {
         n: this.tick,
-        t: now,
         e: this.epoch,
-        puck: { x: mx(puck.x), y: my(puck.y), vx: round1(puck.vx * sgn), vy: round1(puck.vy * sgn) },
-        you: { x: mx(me.x), y: my(me.y) },
-        opp: { x: mx(opp.x), y: my(opp.y), vx: round1(opp.vx * sgn), vy: round1(opp.vy * sgn) },
+        ack: this.lastAck[side],
+        puck: st(puck),
+        you: st(paddles[side]),
+        opp: st(paddles[side === "host" ? "guest" : "host"]),
         hits: events.length ? events.map((e) => ({ k: e.k, x: mx(e.x), y: my(e.y), s: Math.round(e.s) })) : undefined,
       };
     }, "game_state");
