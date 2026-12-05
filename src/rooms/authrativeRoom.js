@@ -1,389 +1,368 @@
-import { Room } from "@colyseus/core";
 import { LobbyState, Player } from "./schema/lobbySchema.js";
-import { JWT } from "@colyseus/auth";
-import { GameState } from "./schema/gameState.js";
-
 import { BaseRoom } from "./baseRoom.js";
 
 import user from "../models/user.js";
 import gameSetting from "../models/gameSettings.js";
-
-// Importing models
 import game from "../models/game.js";
-// Assuming you have a GameRecord model imported
 import gameRecord from "../models/gameRecord.js";
 
-// Importing Physics
-import { ArcadePhysics } from "arcade-physics";
-// const setting = await gameSetting.findOne();
-// console.log(setting);
+import { AirHockeyPhysics, TABLE, paddleBounds } from "../game/airHockeyPhysics.js";
 
+const SIM_HZ = 60;
+const STEP = 1 / SIM_HZ;
+const SNAPSHOT_EVERY = 2;          // 60Hz sim -> 30Hz snapshots
+const COUNTDOWN_MS = 3000;
+const GOAL_PAUSE_MS = 2000;
+const LOAD_TIMEOUT_MS = 15000;
+const WAIT_FOR_OPPONENT_MS = 60000;
+const HIT_EVENT_MIN_GAP_MS = 60;
+const SETTINGS_ID = "685469d874509929e57f323c";
+
+const round1 = (n) => Math.round(n * 10) / 10;
+
+/**
+ * Server-authoritative air hockey match.
+ *
+ * The server owns puck, paddles, score, clock and goal detection.
+ * Clients only send paddle *targets* ("input") and render snapshots.
+ * Every client always sees itself at the bottom of the table; the server
+ * mirrors coordinates for the guest so the client needs no flipping logic.
+ *
+ * phase: waiting -> loading -> countdown -> playing <-> goal -> over
+ */
 export class AuthorativeRoom extends BaseRoom {
+  maxClients = 2;
 
-    gameWidth = 506;
-    gameHeight = 900;
-    TICK = 0;
+  gameId = null;
+  ENTRY_FEE = 200;
+  rewardMultiplier = 2;
+  matchDuration = 3 * 60 * 1000;
 
-    maxClients = 2;
-    autoDispose = false;
-    playersMeta = [];
-    readyPlayers = new Map();
-    gameId = null;
-    Host = null;
-    ENTRY_FEE = 200; // Example entry fee for the game
+  async onCreate(options) {
+    await this.loadSettings();
 
-    timer = null;
-    matchDuration = 1 * 60 * 1000; // 3 minutes
-    goalCount = new Map();
+    this.state = new LobbyState();
+    this.challenger = options?.challenger;
+    this.opponent = options?.opponent;
+    this.setPrivate(true);
 
+    this.phase = "waiting";
+    this.epoch = 0;          // increments on every reset so clients never interpolate across a teleport
+    this.tick = 0;
+    this.acc = 0;
+    this.scores = { host: 0, guest: 0 };
+    this.sideOf = new Map();  // sessionId -> 'host' | 'guest'
+    this.seats = {};          // side -> { client, name, userId }
+    this.ready = new Set();
+    this.loaded = new Set();
+    this.lastInputSeq = new Map();
+    this.lastHitAt = { p: 0, w: 0 };
+    this.settled = false;
 
-    initPhysics() {
-        this.physics = new ArcadePhysics({
-            width: this.gameWidth,
-            height: this.gameHeight,
-            gravity: {
-                x: 0,
-                y: 0
-            }
-        });
+    this.sim = new AirHockeyPhysics({
+      puckMaxSpeed: this.puckMaxSpeed,
+      puckDrag: this.puckDrag,
+    });
 
-        this.puck = this.physics.add.body(232.85883681535856, 462.35883681535853);
-        // this.puck.setDisplaySize(64 , 64);
-        this.puck.setCircle(32, 0, 0)
-        this.puck.setBounce(1)
-        this.puck.setMass(0.5);
-         this.puck.setFriction(0, 0);
-        this.puck.setAllowRotation();
-        this.puck.setMaxVelocity(1000 , 1000);
-        this.puck.setCollideWorldBounds(true);
-        this.puck.setVelocity(100 , 100);
+    this.onMessage("ready", (client) => this.onClientReady(client));
+    this.onMessage("client_loaded", (client) => this.onClientLoaded(client));
+    this.onMessage("input", (client, data) => this.onInput(client, data));
+    this.onMessage("ping", (client, t) => client.send("pong", t));
+
+    this.setSimulationInterval((deltaMs) => this.update(deltaMs), 1000 / SIM_HZ);
+
+    // do not leak rooms nobody ever joined
+    this.clock.setTimeout(() => {
+      if (this.phase === "waiting" && this.clients.length < 2) this.disconnect();
+    }, WAIT_FOR_OPPONENT_MS);
+  }
+
+  async loadSettings() {
+    let s = null;
+    try {
+      s = (await gameSetting.findById(SETTINGS_ID)) || (await gameSetting.findOne());
+    } catch (err) {
+      console.error("Could not load game settings, using defaults:", err.message);
+    }
+    this.gameSettings = s;
+    if (s) {
+      this.ENTRY_FEE = s.entryFee;
+      this.matchDuration = s.timeLimit * 60 * 1000;
+      this.rewardMultiplier = s.rewardMultiplier;
+      this.puckMaxSpeed = s.puck?.maxSpeed;
+      this.puckDrag = s.puck?.friction;
+    }
+  }
+
+  /* ───────────────────────── join / leave ───────────────────────── */
+
+  onJoin(client, options, auth) {
+    if (!auth || this.isAlreadyInRoom(auth) || this.phase !== "waiting") {
+      client.leave();
+      return;
     }
 
+    const player = new Player();
+    player.name = auth.name;
+    player.id = client.sessionId;
+    player.userId = auth.userId;
+    player.email = auth.email;
+    player.client = client;
+    player.status = "waiting";
+    player.isHost = this.state.p.size === 0;
+    this.state.p.set(client.sessionId, player);
 
-    // Keeps the player record
-    // Also implements the way where a user joins the room only once
+    const side = player.isHost ? "host" : "guest";
+    this.sideOf.set(client.sessionId, side);
+    this.seats[side] = { client, name: player.name, userId: player.userId };
 
+    client.send("pre_player_join", { name: player.name, isHost: player.isHost });
 
-    async onCreate(options) {
-        
-        this.gameSettings = await gameSetting.findById('685469d874509929e57f323c');
-        console.log('Game Settings', this.gameSettings);
-        this.ENTRY_FEE = this.gameSettings.entryFee;
-        this.matchDuration = this.gameSettings.timeLimit * 60 * 1000// 3 minutes
+    if (this.state.p.size === 2) {
+      const [p1, p2] = [...this.state.p.values()];
+      p1.client.send("player_join", { name: p2.name, isHost: p2.isHost });
+      p2.client.send("player_join", { name: p1.name, isHost: p1.isHost });
+    }
+  }
 
-        this.rewardMultiplier = this.gameSettings.rewardMultiplier
-        this.state = new LobbyState();
-        this.gameState = new GameState();
-        this.challenger = options.challenger;
-        this.opponent = options.opponent;
-        this.setPrivate(true);
+  async onLeave(client) {
+    const side = this.sideOf.get(client.sessionId);
+    this.state.p.delete(client.sessionId);
+    this.sideOf.delete(client.sessionId);
+    this.ready.delete(client.sessionId);
+    this.loaded.delete(client.sessionId);
+    if (!side) return;
 
-        // console.log('Game Room Created: ' , options);
-        // console.log('Game State: ' , this.gameState);
-        this.broadcast("welcome", "Welcome to the game room");
-        this.onMessage("gameStart", (client, message) => {
-            this.broadcast("gameStart", message, { except: client });
-        });
+    const live = ["countdown", "playing", "goal"].includes(this.phase);
+    if (live) {
+      await this.finishMatch("player_left", side);
+    }
+  }
 
-        this.onMessage('ready', async (client, data) => {
-            this.state.p.get(client.sessionId).status = "ready";
-            const readyPlayers = [...this.state.p.values()].filter(player => player.status === 'ready');
-            if (readyPlayers.length === this.state.p.size) {
-                //this.broadcast("ready" , data );
-                readyPlayers[0].client.send('ready', { message: readyPlayers[1].name + 'is Ready!!!' });
-                readyPlayers[1].client.send('ready', { message: readyPlayers[0].name + 'is Ready!!!' });
+  onDispose() {
+    console.log("AuthorativeRoom disposed:", this.roomId);
+  }
 
-                // Populate Game Database here (1st Choice)
-                // Populate Game Data
-                const gameData = await game.create({ gameMode: 'PVP', timeLimit: '10', type: 'online' });
+  /* ───────────────────────── handshake ───────────────────────── */
 
-                this.gameId = gameData._id;
-                // Initialize goal counts
-                this.goalCount.set(readyPlayers[0].id, 0);
-                this.goalCount.set(readyPlayers[1].id, 0);
+  onClientReady(client) {
+    if (this.phase !== "waiting" || !this.sideOf.has(client.sessionId)) return;
+    this.ready.add(client.sessionId);
+    if (this.ready.size < 2 || this.state.p.size < 2) return;
 
-                // Start match timer
-                this.startMatchTimer();
+    this.phase = "loading";
+    const [a, b] = [...this.state.p.values()];
+    a.client.send("ready", { message: `${b.name} is Ready!` });
+    b.client.send("ready", { message: `${a.name} is Ready!` });
 
-            }
-        });
+    game.create({ gameMode: "PVP", timeLimit: "10", type: "online" })
+      .then((g) => { this.gameId = g._id; })
+      .catch((e) => console.error("Error creating game:", e));
 
-        this.onMessage('position', (client, data) => {
-            this.broadcast('clientInputs', data, { except: client });
-        });
+    // never hang forever if a client fails to load
+    this.clock.setTimeout(() => {
+      if (this.phase === "loading") this.beginCountdown();
+    }, LOAD_TIMEOUT_MS);
+  }
 
-        // Network Physics Implementation (new)
+  onClientLoaded(client) {
+    if (this.phase !== "loading" || !this.sideOf.has(client.sessionId)) return;
+    this.loaded.add(client.sessionId);
+    if (this.loaded.size >= 2) this.beginCountdown();
+  }
 
-        this.onMessage('game_state', (client, gameState) => {
-            this.gameState.player1.x = 10;
-            this.broadcast('game_state', gameState, { except: client });
-        });
+  beginCountdown() {
+    this.phase = "countdown";
+    this.sim.reset();
+    this.epoch++;
+    this.countdownEnd = Date.now() + COUNTDOWN_MS;
+    this.startedAt = new Date();
+    this.broadcast("game_start", {
+      countdown: COUNTDOWN_MS,
+      config: {
+        table: TABLE,
+        paddleBounds: paddleBounds("host"), // mirrored for the guest by the client
+        snapshotHz: SIM_HZ / SNAPSHOT_EVERY,
+      },
+    });
+  }
 
-        this.onMessage('Goal', (client, data) => {
-            if (data.goal == 'goal-top') {
-                const current = this.goalCount.get(client.sessionId) || 0;
-                this.goalCount.set(client.sessionId, current + 1);
-            }
-            if (data.goal == 'goal-bottom') {
-                const player = [...this.state.p.values()].filter(player => player.isHost == false);
-                const current = this.goalCount.get(player[0].id) || 0;
-                this.goalCount.set(player[0].id, current + 1);
-            }
-            this.broadcast('Goal', data, { except: client });
-        })
+  /* ───────────────────────── input ───────────────────────── */
 
-        this.onMessage('pause', (client, gameState) => {
-            this.broadcast('pause', gameState, { except: client });
-        });
+  onInput(client, data) {
+    const side = this.sideOf.get(client.sessionId);
+    if (!side || !data) return;
+    if (this.phase === "over" || this.phase === "waiting" || this.phase === "loading") return;
 
-        this.onMessage('resume', (client, gameState) => {
-            this.broadcast('resume', gameState, { except: client });
-        });
-
-        // End
+    const seq = Number(data.seq);
+    if (Number.isFinite(seq)) {
+      if (seq <= (this.lastInputSeq.get(client.sessionId) ?? -1)) return; // stale / reordered
+      this.lastInputSeq.set(client.sessionId, seq);
     }
 
-    onJoin(client, options, auth) {
-        if (this.isAlreadyInRoom(auth)) {
-            client.leave();
-            return;
-        }
+    let { x, y } = data;
+    if (typeof x !== "number" || typeof y !== "number") return;
+    if (side === "guest") { x = TABLE.W - x; y = TABLE.H - y; } // client view -> host view
+    this.sim.setPaddleTarget(side, x, y);
+  }
 
-        const player = new Player();
-        player.name = auth.name;
-        player.id = client.sessionId;
-        player.userId = auth.userId;
-        player.email = auth.email;
-        player.client = client;
-        player.status = "waiting";
-        player.isHost = this.state.p.size === 0;
-        this.state.p.set(client.sessionId, player);
+  /* ───────────────────────── main loop ───────────────────────── */
 
-        client.send("pre_player_join", {
-            name: player.name,
-            isHost: player.isHost,
-        });
+  update(deltaMs) {
+    const now = Date.now();
+    this.acc += Math.min(deltaMs, 100) / 1000;  // clamp to avoid spiral of death after a stall
 
-        if (this.state.p.size === 2) {
-            clearTimeout(this.challengeTimeout);
-            const [p1, p2] = [...this.state.p.values()];
-            p1.client.send("player_join", { name: p2.name, isHost: p2.isHost });
-            p2.client.send("player_join", { name: p1.name, isHost: p1.isHost });
-        }
+    if (this.phase === "countdown" && now >= this.countdownEnd) {
+      this.phase = "playing";
+      this.matchEnd = now + this.matchDuration;
+      this.nextTimerBroadcast = now;
     }
 
-    gameLoop(){
-        this.physics.world.update(this.TICK*1000 , 1000 / 60);
-        this.physics.world.postUpdate(this.TICK * 1000, 1000 / 60)
-        this.TICK++;
-
-        this.broadcast("game_state", {
-            puck: {
-                x: this.puck.x,
-                y: this.puck.y,
-                vx: this.puck.velocity.x,
-                vy: this.puck.velocity.y
-            },
-            timestamp: Date.now(),
-            players: [...this.state.p.values()].map(player => ({
-                id: player.id,
-                x: player.x,
-                y: player.y,
-                isHost: player.isHost
-            }))
-        })
-
-        
+    if (this.phase === "goal" && now >= this.goalResumeAt) {
+      this.matchEnd += GOAL_PAUSE_MS;      // goal celebration does not eat match time
+      this.sim.reset();
+      this.epoch++;
+      this.phase = "playing";
+      this.sendEach((side) => ({ epoch: this.epoch, scores: this.scoresFor(side) }), "reset");
     }
 
-
-    startMatchTimer() {
-        this.initPhysics();
-        const matchEndTime = Date.now() + this.matchDuration;
-        this.gameLoopTimer = setInterval(() => { this.gameLoop()}, 1000 / 40); // 60 FPS game loop
-        this.timer = setInterval(() => {
-            const remaining = matchEndTime - Date.now();
-            if (remaining <= 0) {
-                clearInterval(this.timer);
-                clearInterval(this.gameLoopTimer);
-                this.endGameDueToTimeout();
-            } else {
-                this.broadcast("match_timer", { remaining });
-            }
-        }, 1000);
+    while (this.acc >= STEP) {
+      this.acc -= STEP;
+      this.tick++;
+      if (this.phase === "playing") {
+        const scorer = this.sim.step(STEP);
+        if (scorer) { this.onGoal(scorer, now); break; }
+      } else if (this.phase === "countdown" || this.phase === "goal") {
+        // keep paddles following input so players can position themselves
+        this.sim.paddles.host.vx = this.sim.paddles.host.vy = 0;
+        this.sim.paddles.guest.vx = this.sim.paddles.guest.vy = 0;
+      }
+      if (this.tick % SNAPSHOT_EVERY === 0 && this.phase !== "waiting" && this.phase !== "loading" && this.phase !== "over") {
+        this.sendSnapshots(now);
+      }
     }
 
-    endGameDueToTimeout() {
-        const [p1, p2] = [...this.state.p.values()];
-        const goals1 = this.goalCount.get(p1.id) || 0;
-        const goals2 = this.goalCount.get(p2.id) || 0;
+    if (this.phase === "playing") {
+      const remaining = this.matchEnd - now;
+      if (remaining <= 0) {
+        this.finishMatch("time_up");
+      } else if (now >= this.nextTimerBroadcast) {
+        this.nextTimerBroadcast = now + 1000;
+        this.broadcast("match_timer", { remaining });
+      }
+    }
+  }
 
-        let earnedCoins1 = 0;
-        let earnedCoins2 = 0;
+  scoresFor(side) {
+    const other = side === "host" ? "guest" : "host";
+    return { you: this.scores[side], opp: this.scores[other] };
+  }
 
-        let winner;
-        if (goals1 > goals2) {
-            winner = p1.name;
-            earnedCoins1 = this.ENTRY_FEE;
-            earnedCoins2 = 0;
-            this.doTransaction(p1.userId, 'ADD');
-            this.doTransaction(p2.userId, 'DEDUCT');
-        }
-        else if (goals2 > goals1) {
-            winner = p2.name;
-            earnedCoins1 = 0;
-            earnedCoins2 = this.ENTRY_FEE;
-            this.doTransaction(p2.userId, 'ADD');
-            this.doTransaction(p1.userId, 'DEDUCT');
-        }
-        else {
-            winner = "Draw";
-        }
+  /** Send a per-side payload built by `build(side)`. */
+  sendEach(build, type) {
+    for (const side of ["host", "guest"]) {
+      const seat = this.seats[side];
+      if (seat && this.sideOf.has(seat.client.sessionId)) seat.client.send(type, build(side));
+    }
+  }
 
-        // Update game status to finished
-        game.findByIdAndUpdate(this.gameId, {
-            status: 'finished',
-            endReason: 'time_up',
-            updatedAt: new Date(),
-        })
-            .then(() => {
-                console.log("Game status updated successfully.");
-            })
-            .catch((error) => {
-                console.error("Error updating game status:", error);
-            });
+  sendSnapshots(now) {
+    const { puck, paddles } = this.sim;
+    const events = this.sim.drainEvents().filter((e) => {
+      if (now - this.lastHitAt[e.k] < HIT_EVENT_MIN_GAP_MS) return false;
+      this.lastHitAt[e.k] = now;
+      return true;
+    });
 
-        // Save game record to database
-        this.saveGameRecord({
-            gameID: this.gameId,
-            players: [
-                { user: p1.userId, score: goals1, coinsEarned: earnedCoins1 },
-                { user: p2.userId, score: goals2, coinsEarned: earnedCoins2 },
-            ],
-            winner: winner === "Draw" ? null : (winner === p1.name ? p1.userId : p2.userId),
-            startTime: new Date(),
-            endTime: new Date(),
-        });
+    this.sendEach((side) => {
+      const mirror = side === "guest";
+      const mx = (x) => round1(mirror ? TABLE.W - x : x);
+      const my = (y) => round1(mirror ? TABLE.H - y : y);
+      const sgn = mirror ? -1 : 1;
+      const me = paddles[side];
+      const opp = paddles[side === "host" ? "guest" : "host"];
+      return {
+        n: this.tick,
+        t: now,
+        e: this.epoch,
+        puck: { x: mx(puck.x), y: my(puck.y), vx: round1(puck.vx * sgn), vy: round1(puck.vy * sgn) },
+        you: { x: mx(me.x), y: my(me.y) },
+        opp: { x: mx(opp.x), y: my(opp.y), vx: round1(opp.vx * sgn), vy: round1(opp.vy * sgn) },
+        hits: events.length ? events.map((e) => ({ k: e.k, x: mx(e.x), y: my(e.y), s: Math.round(e.s) })) : undefined,
+      };
+    }, "game_state");
+  }
 
-        this.broadcast("game_over", {
-            reason: "time_up",
-            scores: {
-                [p1.name]: goals1,
-                [p2.name]: goals2,
-            },
-            winner,
-        });
+  /* ───────────────────────── goals & end of match ───────────────────────── */
 
-        this.lock(); // Prevent further joins
-        // setTimeout(() => this.disconnect(), 5000); // Cleanup room
+  onGoal(scorer, now) {
+    this.scores[scorer]++;
+    this.phase = "goal";
+    this.goalResumeAt = now + GOAL_PAUSE_MS;
+    this.sendSnapshots(now); // final puck position (inside the goal)
+    this.sendEach((side) => ({
+      scorer: side === scorer ? "you" : "opp",
+      scores: this.scoresFor(side),
+    }), "Goal");
+  }
+
+  async finishMatch(reason, leaverSide = null) {
+    if (this.settled) return;
+    this.settled = true;
+    this.phase = "over";
+
+    const host = this.seats.host;
+    const guest = this.seats.guest;
+    const goals = { host: this.scores.host, guest: this.scores.guest };
+
+    let winnerSide = null;
+    if (reason === "player_left") winnerSide = leaverSide === "host" ? "guest" : "host";
+    else if (goals.host > goals.guest) winnerSide = "host";
+    else if (goals.guest > goals.host) winnerSide = "guest";
+
+    const loserSide = winnerSide ? (winnerSide === "host" ? "guest" : "host") : null;
+    const winnerSeat = winnerSide ? this.seats[winnerSide] : null;
+
+    try {
+      if (winnerSide) {
+        await Promise.all([
+          this.doTransaction(this.seats[winnerSide].userId, "ADD"),
+          this.doTransaction(this.seats[loserSide].userId, "DEDUCT"),
+        ]);
+      }
+      await game.findByIdAndUpdate(this.gameId, {
+        status: "finished",
+        endReason: reason,
+        updatedAt: new Date(),
+      });
+      await gameRecord.create({
+        gameID: this.gameId,
+        players: [
+          { user: host.userId, score: goals.host, coinsEarned: winnerSide === "host" ? this.ENTRY_FEE : 0 },
+          { user: guest.userId, score: goals.guest, coinsEarned: winnerSide === "guest" ? this.ENTRY_FEE : 0 },
+        ],
+        winner: winnerSeat ? winnerSeat.userId : null,
+        startTime: this.startedAt,
+        endTime: new Date(),
+      });
+    } catch (error) {
+      console.error("Error settling match:", error);
     }
 
-    doTransaction(playerId, transaction) {
-        // Implement transaction logic here
-        switch (transaction) {
-            case 'ADD':
-                user.findByIdAndUpdate(playerId, { $inc: { coins: (this.ENTRY_FEE * this.rewardMultiplier) } })
-                    .then(() => {
-                        console.log(`Coins added to player ${playerId}`);
-                    })
-                    .catch((error) => {
-                        console.error("Error adding coins:", error);
-                    });
-                break;
-            case 'DEDUCT':
-                // Deduct coins from the player
-                user.findByIdAndUpdate(playerId, { $inc: { coins: -this.ENTRY_FEE } })
-                    .then(() => {
-                        console.log(`Coins deducted from player ${playerId}`);
-                    })
-                    .catch((error) => {
-                        console.error("Error deducting coins:", error);
-                    });
+    this.broadcast("game_over", {
+      reason,
+      scores: { [host.name]: goals.host, [guest.name]: goals.guest },
+      winner: winnerSeat ? winnerSeat.name : "Draw",
+    });
 
-                break;
-        }
+    // give clients a moment to show the result, then close the room
+    this.clock.setTimeout(() => this.disconnect(), 15000);
+  }
 
-
-        // For example, deducting coins from the player
-        console.log(`Transaction for ${playerId}:`, transaction);
-    }
-
-    onDispose() {
-        // Optionally notify Redis to clean challenge state
-        console.log("ChallengeRoom disposed:", this.roomId);
-    }
-
-    async onLeave(client) {
-        console.log(`${client.sessionId} left the room`);
-
-        const leaver = this.state.p.get(client.sessionId);
-        this.state.p.delete(client.sessionId); // Always remove the leaver first
-
-        // If game hasn't started or only 1 player in room, do nothing further
-        if (this.state.p.size < 1 || !leaver) {
-            console.log("Safe exit: Only one player or player not tracked.");
-            return;
-        }
-
-        // One player remains → auto win
-        const [remaining] = [...this.state.p.values()];
-
-        const leaverGoals = this.goalCount.get(leaver.id) || 0;
-        const remainingGoals = this.goalCount.get(remaining.id) || 0;
-
-        const winner = remaining.name;
-        const earnedCoinsWinner = this.ENTRY_FEE;
-        const earnedCoinsLeaver = 0;
-
-        try {
-            await this.doTransaction(remaining.userId, 'ADD');
-            await this.doTransaction(leaver.userId, 'DEDUCT');
-
-            await game.findByIdAndUpdate(this.gameId, {
-                status: 'finished',
-                endReason: 'player_left',
-                updatedAt: new Date(),
-            });
-
-            await this.saveGameRecord({
-                gameID: this.gameId,
-                players: [
-                    { user: remaining.userId, score: remainingGoals, coinsEarned: earnedCoinsWinner },
-                    { user: leaver.userId, score: leaverGoals, coinsEarned: earnedCoinsLeaver },
-                ],
-                winner: remaining.userId,
-                startTime: new Date(),
-                endTime: new Date(),
-            });
-
-            this.broadcast("game_over", {
-                reason: "player_left",
-                scores: {
-                    [remaining.name]: remainingGoals,
-                    [leaver.name]: leaverGoals,
-                },
-                winner,
-            });
-
-        } catch (error) {
-            console.error("Error during player leave processing:", error);
-        }
-
-        // this.lock();        // Prevent others from joining
-        // this.disconnect();  // Close room
-    }
-
-
-
-    saveGameRecord(record) {
-
-
-        gameRecord.create(record)
-            .then(() => {
-                console.log("Game record saved successfully.");
-            })
-            .catch((error) => {
-                console.error("Error saving game record:", error);
-            });
-    }
+  doTransaction(playerId, transaction) {
+    const delta = transaction === "ADD" ? this.ENTRY_FEE * this.rewardMultiplier : -this.ENTRY_FEE;
+    return user.findByIdAndUpdate(playerId, { $inc: { coins: delta } })
+      .then(() => console.log(`Coins ${transaction} for player ${playerId}`))
+      .catch((error) => console.error(`Error on ${transaction} for ${playerId}:`, error));
+  }
 }
