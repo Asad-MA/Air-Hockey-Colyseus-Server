@@ -1,12 +1,12 @@
+import { ServerError } from "@colyseus/core";
 import { LobbyState, Player } from "./schema/lobbySchema.js";
 import { BaseRoom } from "./baseRoom.js";
 
-import user from "../models/user.js";
-import gameSetting from "../models/gameSettings.js";
-import game from "../models/game.js";
-import gameRecord from "../models/gameRecord.js";
-
 import { AirHockeyPhysics, PHYSICS_VERSION, TABLE } from "../game/airHockeyPhysics.js";
+import { evaluateSeats, missingSides, OTHER_SIDE } from "../game/disconnectPolicy.js";
+import { MATCH_CONFIG } from "../config/matchConfig.js";
+import { services } from "../services/matchSettlement.js";
+import { activeMatches } from "../services/activeMatches.js";
 
 const SIM_HZ = 60;
 const STEP = 1 / SIM_HZ;
@@ -14,9 +14,16 @@ const MAX_INPUT_QUEUE = 4;         // inputs are consumed 1 per tick; if a clien
 const COUNTDOWN_MS = 3000;
 const GOAL_PAUSE_MS = 2000;
 const LOAD_TIMEOUT_MS = 15000;
-const WAIT_FOR_OPPONENT_MS = 60000;
 const HIT_EVENT_MIN_GAP_MS = 60;
-const SETTINGS_ID = "685469d874509929e57f323c";
+const RESULT_LINGER_MS = 15000;
+const CANCEL_LINGER_MS = 3000;
+
+/** Stable, machine-readable join errors. The client decides retry / give up from these. */
+export const JOIN_ERROR = Object.freeze({
+  NOT_A_PARTICIPANT: "NOT_A_PARTICIPANT",   // not one of the two players this room was created for -> never retry
+  GRACE_EXPIRED: "GRACE_EXPIRED",           // player was away too long and forfeited -> never retry
+  ROOM_CLOSED: "ROOM_CLOSED",               // match already finished / cancelled -> never retry
+});
 
 const round1 = (n) => Math.round(n * 100) / 100;
 
@@ -33,9 +40,25 @@ const round1 = (n) => Math.round(n * 100) / 100;
  * mirrors coordinates for the guest so the client needs no flipping logic.
  *
  * phase: waiting -> loading -> countdown -> playing <-> goal -> over
+ *
+ * Connection handling (SRS: pause on disconnect, rejoin within a limited time):
+ *  - The room is created for exactly two known players (`options.expected = [host, guest]`).
+ *    Seats belong to the PLAYER (email), not to a socket, so a player can come back on a new
+ *    socket / after a page refresh and gets the same seat.
+ *  - While a live match is missing a player it is PAUSED for both: simulation, clock and inputs
+ *    are frozen and both players are told why (`game_paused`).
+ *  - Every missing player has RECONNECT_GRACE_MS (10s) to come back. When everyone is back the
+ *    match resumes after a short countdown (`game_resumed`).
+ *  - If the grace expires the connected player wins by forfeit. If nobody is left the match is
+ *    abandoned without a winner. Before the first whistle a no-show just cancels the match.
+ *  The decision logic itself is the pure `evaluateSeats()` in game/disconnectPolicy.js.
  */
 export class AuthorativeRoom extends BaseRoom {
-  maxClients = 2;
+  // Two players, but Colyseus must not lock the room while a half-dead old socket still occupies a seat:
+  // the allow-list in onJoin() (not the client cap) decides who may enter, and a new connection of a
+  // seat's owner replaces the old one.
+  maxClients = 4;
+  autoDispose = false;       // the room decides when it is over (finish / cancel), never "everyone dropped for a second"
 
   gameId = null;
   ENTRY_FEE = 200;
@@ -43,11 +66,15 @@ export class AuthorativeRoom extends BaseRoom {
   matchDuration = 3 * 60 * 1000;
 
   async onCreate(options) {
+    const expected = options?.expected;
+    if (!Array.isArray(expected) || expected.length !== 2 || expected.some((p) => !p?.email)) {
+      throw new ServerError(4002, "AUTHENTICATED_GAME requires options.expected = [host, guest] with emails");
+    }
+
     await this.loadSettings();
 
     this.state = new LobbyState();
-    this.challenger = options?.challenger;
-    this.opponent = options?.opponent;
+    this.gameType = options.gameType || "online";
     this.setPrivate(true);
 
     this.phase = "waiting";
@@ -56,7 +83,10 @@ export class AuthorativeRoom extends BaseRoom {
     this.acc = 0;
     this.scores = { host: 0, guest: 0 };
     this.sideOf = new Map();  // sessionId -> 'host' | 'guest'
-    this.seats = {};          // side -> { client, name, userId }
+    this.seats = {
+      host: this.newSeat("host", expected[0]),
+      guest: this.newSeat("guest", expected[1]),
+    };
     this.ready = new Set();
     this.loaded = new Set();
     this.inputQueues = { host: [], guest: [] };
@@ -64,12 +94,20 @@ export class AuthorativeRoom extends BaseRoom {
     this.lastAck = { host: -1, guest: -1 };
     this.lastHitAt = { p: 0, w: 0 };
     this.settled = false;
+    this.result = null;
+    this.paused = false;
+    this.pausedAt = 0;
+    this.resumeTimer = null;
+    this.startedAt = null;
 
     this.sim = new AirHockeyPhysics({
       ...(this.puckMaxSpeed ? { puckMaxSpeed: this.puckMaxSpeed } : {}),
       ...(typeof this.puckDrag === "number" ? { puckDrag: this.puckDrag } : {}),
     });
 
+    // `hello` = "my listeners are registered, tell me where we are". Sending state from onJoin would race the
+    // client attaching its handlers (messages that arrive earlier are silently dropped), so we answer on request.
+    this.onMessage("hello", (client) => this.sendWelcome(client));
     this.onMessage("ready", (client) => this.onClientReady(client));
     this.onMessage("client_loaded", (client) => this.onClientLoaded(client));
     this.onMessage("input", (client, data) => this.onInput(client, data));
@@ -77,19 +115,39 @@ export class AuthorativeRoom extends BaseRoom {
 
     this.setSimulationInterval((deltaMs) => this.update(deltaMs), 1000 / SIM_HZ);
 
-    // do not leak rooms nobody ever joined
+    await activeMatches.set(expected.map((p) => p.email), this.roomId);
+
+    // Nobody may hold the room hostage: players who never show up forfeit their seat.
+    for (const seat of Object.values(this.seats)) this.armGraceTimer(seat, MATCH_CONFIG.INITIAL_JOIN_TIMEOUT_MS);
+
+    // Last line of defence against a stuck room (e.g. a bug leaves it un-finished): settle it eventually.
     this.clock.setTimeout(() => {
-      if (this.phase === "waiting" && this.clients.length < 2) this.disconnect();
-    }, WAIT_FOR_OPPONENT_MS);
+      if (this.settled) return;
+      console.error(`[${this.roomId}] watchdog fired, closing stuck match`);
+      if (this.isLive()) this.finishMatch("time_up");
+      else this.cancelMatch("timeout");
+    }, this.matchDuration * 2 + 5 * 60 * 1000);
+  }
+
+  newSeat(side, who) {
+    return {
+      side,
+      email: String(who.email).toLowerCase(),
+      userId: who.userId || null,
+      name: who.name || null,
+      client: null,
+      connected: false,
+      expired: false,       // away for longer than the grace period -> forfeited
+      everJoined: false,
+      rejoined: false,
+      needsSync: false,     // re-joined but its Game scene has not confirmed (`client_loaded`) yet
+      graceTimer: null,
+      graceDeadline: 0,
+    };
   }
 
   async loadSettings() {
-    let s = null;
-    try {
-      s = (await gameSetting.findById(SETTINGS_ID)) || (await gameSetting.findOne());
-    } catch (err) {
-      console.error("Could not load game settings, using defaults:", err.message);
-    }
+    const s = await services.settlement.loadSettings();
     this.gameSettings = s;
     if (s) {
       this.ENTRY_FEE = s.entryFee;
@@ -100,13 +158,50 @@ export class AuthorativeRoom extends BaseRoom {
     }
   }
 
+  /* ───────────────────────── helpers ───────────────────────── */
+
+  isLive() {
+    return this.phase === "countdown" || this.phase === "playing" || this.phase === "goal";
+  }
+
+  seatOfEmail(email) {
+    const e = String(email || "").toLowerCase();
+    return Object.values(this.seats).find((s) => s.email === e) || null;
+  }
+
+  connectedSeats() {
+    return Object.values(this.seats).filter((s) => s.connected && s.client);
+  }
+
+  allConnected() {
+    return Object.values(this.seats).every((s) => s.connected && !s.expired);
+  }
+
   /* ───────────────────────── join / leave ───────────────────────── */
 
   onJoin(client, options, auth) {
-    if (!auth || this.isAlreadyInRoom(auth) || this.phase !== "waiting") {
-      client.leave();
-      return;
+    const seat = this.seatOfEmail(auth?.email);
+    if (!seat) throw new ServerError(4002, JOIN_ERROR.NOT_A_PARTICIPANT);
+    if (seat.expired) throw new ServerError(4002, JOIN_ERROR.GRACE_EXPIRED);
+    if (this.settled && !this.result) throw new ServerError(4002, JOIN_ERROR.ROOM_CLOSED); // cancelled
+
+    // Same player opened a second tab / their old socket is half-dead: the NEW connection wins.
+    if (seat.connected && seat.client) {
+      const old = seat.client;
+      this.onSeatLost(seat, old);
+      old.leave(4001, "REPLACED_BY_NEW_CONNECTION");
     }
+
+    const rejoin = seat.everJoined;
+    seat.client = client;
+    seat.connected = true;
+    seat.everJoined = true;
+    seat.userId = auth.userId;
+    seat.name = auth.name;
+    seat.rejoined = rejoin;
+    seat.needsSync = rejoin && (this.isLive() || this.phase === "over");
+    this.clearGraceTimer(seat);
+    this.sideOf.set(client.sessionId, seat.side);
 
     const player = new Player();
     player.name = auth.name;
@@ -115,37 +210,177 @@ export class AuthorativeRoom extends BaseRoom {
     player.email = auth.email;
     player.client = client;
     player.status = "waiting";
-    player.isHost = this.state.p.size === 0;
+    player.isHost = seat.side === "host";
     this.state.p.set(client.sessionId, player);
 
-    const side = player.isHost ? "host" : "guest";
-    this.sideOf.set(client.sessionId, side);
-    this.seats[side] = { client, name: player.name, userId: player.userId };
-
-    client.send("pre_player_join", { name: player.name, isHost: player.isHost });
-
-    if (this.state.p.size === 2) {
-      const [p1, p2] = [...this.state.p.values()];
-      p1.client.send("player_join", { name: p2.name, isHost: p2.isHost });
-      p2.client.send("player_join", { name: p1.name, isHost: p1.isHost });
-    }
+    // The other player may be waiting for exactly this: e.g. they are the winner by forfeit.
+    this.applyOutcome(evaluateSeats(this.seats, { started: this.isLive() }));
   }
 
-  async onLeave(client) {
+  /** Everything a (re)joined client needs to know, sent when it says `hello`. Safe to repeat. */
+  sendWelcome(client) {
+    const side = this.sideOf.get(client.sessionId);
+    if (!side) return;
+    const seat = this.seats[side];
+    const other = this.seats[OTHER_SIDE[side]];
+
+    client.send("pre_player_join", { name: seat.name, isHost: seat.side === "host" });
+
+    // Both players known -> everyone learns who the opponent is (the client answers with `ready`).
+    if (other.everJoined) {
+      client.send("player_join", { name: other.name, isHost: other.side === "host" });
+      if (other.connected && other.client) {
+        other.client.send("player_join", { name: seat.name, isHost: seat.side === "host" });
+      }
+    }
+
+    if (seat.needsSync || (seat.rejoined && this.isLive())) this.sendRejoin(seat);
+    if (this.phase === "loading") client.send("ready", { message: `${other.name} is Ready!` });
+  }
+
+  /** Tell a re-joined client everything its Game scene needs to rebuild itself. */
+  sendRejoin(seat) {
+    const now = Date.now();
+    seat.client.send("rejoin", {
+      phase: this.phase,
+      epoch: this.epoch,
+      paused: this.paused,
+      physics: { version: PHYSICS_VERSION, cfg: this.sim.cfg },
+      scores: this.scoresFor(seat.side),
+      remaining: this.phase === "playing" || this.phase === "goal" ? Math.max(0, this.matchEnd - (this.paused ? this.pausedAt : now)) : null,
+    });
+  }
+
+  onLeave(client /*, consented */) {
     const side = this.sideOf.get(client.sessionId);
     this.state.p.delete(client.sessionId);
     this.sideOf.delete(client.sessionId);
     this.ready.delete(client.sessionId);
     this.loaded.delete(client.sessionId);
-    if (!side) return;
+    if (!side) return;                        // was never seated (rejected join)
 
-    const live = ["countdown", "playing", "goal"].includes(this.phase);
-    if (live) {
-      await this.finishMatch("player_left", side);
+    const seat = this.seats[side];
+    if (seat.client !== client) return;       // already replaced by a newer connection
+    this.onSeatLost(seat, client);
+  }
+
+  /**
+   * A player's connection is gone (dropped, closed the tab, or clicked leave).
+   * All of those are treated alike: the player gets the grace period to come back.
+   */
+  onSeatLost(seat, client) {
+    if (seat.client !== client) return;
+    seat.client = null;
+    seat.connected = false;
+    seat.needsSync = false;
+    this.ready.delete(client.sessionId);
+    this.loaded.delete(client.sessionId);
+    this.sideOf.delete(client.sessionId);
+    this.state.p.delete(client.sessionId);
+
+    if (this.settled) return;                 // match already decided, nothing left to protect
+
+    this.armGraceTimer(seat, MATCH_CONFIG.RECONNECT_GRACE_MS);
+    if (this.isLive()) this.pauseMatch();
+    else if (this.phase === "loading") this.notifyPaused();   // opponent is waiting in the Game scene: tell them why
+  }
+
+  /* ───────────────── grace period, pause & resume ───────────────── */
+
+  armGraceTimer(seat, ms) {
+    this.clearGraceTimer(seat);
+    seat.graceDeadline = Date.now() + ms;
+    seat.graceTimer = this.clock.setTimeout(() => {
+      seat.graceTimer = null;
+      if (seat.connected || this.settled) return;
+      seat.expired = true;
+      this.applyOutcome(evaluateSeats(this.seats, { started: this.isLive() }));
+    }, ms);
+  }
+
+  clearGraceTimer(seat) {
+    if (seat.graceTimer) { seat.graceTimer.clear(); seat.graceTimer = null; }
+    seat.graceDeadline = 0;
+  }
+
+  applyOutcome(outcome) {
+    switch (outcome.type) {
+      case "cancel":  return this.cancelMatch(outcome.reason);
+      case "forfeit": return this.finishMatch("opponent_timeout", outcome.winner);
+      case "abandon": return this.finishMatch("abandoned", null);
+      default: return undefined;
     }
   }
 
+  pauseMatch() {
+    if (this.settled) return;
+    if (this.resumeTimer) { this.resumeTimer.clear(); this.resumeTimer = null; } // a pending resume is void
+    if (!this.paused) {
+      this.paused = true;
+      this.pausedAt = Date.now();
+      this.clearInputs();
+    }
+    this.notifyPaused();
+  }
+
+  /** Tell every connected player WHY the game is paused and how long we wait. */
+  notifyPaused() {
+    const away = missingSides(this.seats).map((s) => this.seats[s]);
+    if (!away.length) return;
+    const first = away.reduce((a, b) => (a.graceDeadline <= b.graceDeadline ? a : b));
+    const graceMs = Math.max(0, first.graceDeadline - Date.now());
+    for (const seat of this.connectedSeats()) {
+      seat.client.send("game_paused", {
+        reason: "opponent_disconnected",
+        player: first.name,
+        graceMs,
+        message: `${first.name} lost connection. The game is paused - waiting up to ${Math.ceil(graceMs / 1000)}s for them to return.`,
+      });
+    }
+  }
+
+  /** Both players are back and in sync -> short countdown, then play on. */
+  maybeResume() {
+    if (!this.paused || this.settled || this.resumeTimer) return;
+    if (!this.allConnected() || Object.values(this.seats).some((s) => s.needsSync)) return;
+
+    // Before the puck is in play there is nothing to resume: simply restart the countdown.
+    if (this.phase === "countdown") {
+      this.paused = false;
+      this.beginCountdown();
+      return;
+    }
+
+    const now = Date.now();
+    this.epoch++;
+    this.clearInputs();
+    const resumeInMs = MATCH_CONFIG.RESUME_COUNTDOWN_MS;
+    this.sendEach((side) => ({
+      epoch: this.epoch,
+      resumeInMs,
+      phase: this.phase,
+      scores: this.scoresFor(side),
+      remaining: Math.max(0, this.matchEnd - this.pausedAt),
+    }), "game_resumed");
+    this.sendSnapshots(now);   // exact frozen state under the new epoch
+
+    this.resumeTimer = this.clock.setTimeout(() => {
+      this.resumeTimer = null;
+      if (this.settled || !this.paused || !this.allConnected()) return;
+      const frozenFor = Date.now() - this.pausedAt;
+      this.matchEnd += frozenFor;                    // the pause never eats match time
+      if (this.goalResumeAt) this.goalResumeAt += frozenFor;
+      this.nextTimerBroadcast = Date.now();
+      this.paused = false;
+      this.acc = 0;
+    }, resumeInMs);
+  }
+
   onDispose() {
+    for (const seat of Object.values(this.seats || {})) this.clearGraceTimer(seat);
+    if (this.seats) {
+      activeMatches.clear(Object.values(this.seats).map((s) => s.email), this.roomId).catch(() => {});
+    }
     console.log("AuthorativeRoom disposed:", this.roomId);
   }
 
@@ -154,27 +389,45 @@ export class AuthorativeRoom extends BaseRoom {
   onClientReady(client) {
     if (this.phase !== "waiting" || !this.sideOf.has(client.sessionId)) return;
     this.ready.add(client.sessionId);
-    if (this.ready.size < 2 || this.state.p.size < 2) return;
+    if (this.ready.size < 2 || !this.allConnected()) return;
 
     this.phase = "loading";
-    const [a, b] = [...this.state.p.values()];
-    a.client.send("ready", { message: `${b.name} is Ready!` });
-    b.client.send("ready", { message: `${a.name} is Ready!` });
+    const { host, guest } = this.seats;
+    host.client.send("ready", { message: `${guest.name} is Ready!` });
+    guest.client.send("ready", { message: `${host.name} is Ready!` });
 
-    game.create({ gameMode: "PVP", timeLimit: "10", type: "online" })
-      .then((g) => { this.gameId = g._id; })
+    services.settlement.createGame(this.gameType)
+      .then((id) => { this.gameId = id; })
       .catch((e) => console.error("Error creating game:", e));
 
     // never hang forever if a client fails to load
     this.clock.setTimeout(() => {
-      if (this.phase === "loading") this.beginCountdown();
+      if (this.phase === "loading" && this.allConnected()) this.beginCountdown();
     }, LOAD_TIMEOUT_MS);
   }
 
   onClientLoaded(client) {
-    if (this.phase !== "loading" || !this.sideOf.has(client.sessionId)) return;
+    const side = this.sideOf.get(client.sessionId);
+    if (!side) return;
+    const seat = this.seats[side];
+
+    // A re-joined player's Game scene is up: bring it up to date.
+    if (seat.needsSync) {
+      seat.needsSync = false;
+      if (this.phase === "over") {             // decided while this player was away: deliver the result now
+        if (this.result) seat.client.send("game_over", this.result);
+        return;
+      }
+      if (this.paused) {
+        if (this.allConnected()) this.maybeResume();
+        else this.notifyPaused();
+        return;
+      }
+    }
+
+    if (this.phase !== "loading") return;
     this.loaded.add(client.sessionId);
-    if (this.loaded.size >= 2) this.beginCountdown();
+    if (this.loaded.size >= 2 && this.allConnected()) this.beginCountdown();
   }
 
   beginCountdown() {
@@ -182,7 +435,7 @@ export class AuthorativeRoom extends BaseRoom {
     this.sim.reset();
     this.epoch++;
     this.countdownEnd = Date.now() + COUNTDOWN_MS;
-    this.startedAt = new Date();
+    this.startedAt = this.startedAt || new Date();
     this.clearInputs();
     this.broadcast("game_start", {
       countdown: COUNTDOWN_MS,
@@ -202,7 +455,7 @@ export class AuthorativeRoom extends BaseRoom {
   onInput(client, data) {
     const side = this.sideOf.get(client.sessionId);
     if (!side || !data) return;
-    if (this.phase !== "countdown" && this.phase !== "playing" && this.phase !== "goal") return;
+    if (!this.isLive() || this.paused) return;
     if (data.e !== this.epoch) return;                 // sent before the latest reset
     const { seq } = data;
     let { x, y } = data;
@@ -230,6 +483,7 @@ export class AuthorativeRoom extends BaseRoom {
   /* ───────────────────────── main loop ───────────────────────── */
 
   update(deltaMs) {
+    if (this.paused) { this.acc = 0; return; }   // frozen: no physics, no clock, no inputs
     const now = Date.now();
     this.acc += Math.min(deltaMs, 100) / 1000;  // clamp to avoid spiral of death after a stall
 
@@ -283,7 +537,7 @@ export class AuthorativeRoom extends BaseRoom {
   sendEach(build, type) {
     for (const side of ["host", "guest"]) {
       const seat = this.seats[side];
-      if (seat && this.sideOf.has(seat.client.sessionId)) seat.client.send(type, build(side));
+      if (seat && seat.connected && seat.client) seat.client.send(type, build(side));
     }
   }
 
@@ -326,63 +580,89 @@ export class AuthorativeRoom extends BaseRoom {
     }), "Goal");
   }
 
-  async finishMatch(reason, leaverSide = null) {
+  /** The match is decided. `winnerSide` null = draw / no result. */
+  async finishMatch(reason, winnerSide = reasonWinner(reason, this.scores)) {
     if (this.settled) return;
     this.settled = true;
     this.phase = "over";
+    this.paused = false;
+    if (this.resumeTimer) { this.resumeTimer.clear(); this.resumeTimer = null; }
+    for (const seat of Object.values(this.seats)) this.clearGraceTimer(seat);
 
-    const host = this.seats.host;
-    const guest = this.seats.guest;
+    const { host, guest } = this.seats;
     const goals = { host: this.scores.host, guest: this.scores.guest };
-
-    let winnerSide = null;
-    if (reason === "player_left") winnerSide = leaverSide === "host" ? "guest" : "host";
-    else if (goals.host > goals.guest) winnerSide = "host";
-    else if (goals.guest > goals.host) winnerSide = "guest";
-
-    const loserSide = winnerSide ? (winnerSide === "host" ? "guest" : "host") : null;
     const winnerSeat = winnerSide ? this.seats[winnerSide] : null;
+    // a result without a winner (draw / abandoned) never moves coins
+    const moneyMoves = !!winnerSide;
 
-    try {
-      if (winnerSide) {
-        await Promise.all([
-          this.doTransaction(this.seats[winnerSide].userId, "ADD"),
-          this.doTransaction(this.seats[loserSide].userId, "DEDUCT"),
-        ]);
-      }
-      await game.findByIdAndUpdate(this.gameId, {
-        status: "finished",
-        endReason: reason,
-        updatedAt: new Date(),
-      });
-      await gameRecord.create({
-        gameID: this.gameId,
-        players: [
-          { user: host.userId, score: goals.host, coinsEarned: winnerSide === "host" ? this.ENTRY_FEE : 0 },
-          { user: guest.userId, score: goals.guest, coinsEarned: winnerSide === "guest" ? this.ENTRY_FEE : 0 },
-        ],
-        winner: winnerSeat ? winnerSeat.userId : null,
-        startTime: this.startedAt,
-        endTime: new Date(),
-      });
-    } catch (error) {
-      console.error("Error settling match:", error);
-    }
-
-    this.broadcast("game_over", {
+    this.result = {
       reason,
       scores: { [host.name]: goals.host, [guest.name]: goals.guest },
       winner: winnerSeat ? winnerSeat.name : "Draw",
-    });
+      message: RESULT_MESSAGES[reason] || null,
+    };
+    // Players hear the result first; bookkeeping must never delay or block that.
+    this.broadcast("game_over", this.result);
 
+    try {
+      await services.settlement.settle({
+        gameId: this.gameId,
+        reason,
+        seats: this.seats,
+        scores: goals,
+        winnerSide: moneyMoves ? winnerSide : null,
+        entryFee: this.ENTRY_FEE,
+        rewardMultiplier: this.rewardMultiplier,
+        startedAt: this.startedAt,
+      });
+    } catch (error) {
+      console.error(`[${this.roomId}] Error settling match:`, error);
+    }
+
+    await this.releasePlayers();
     // give clients a moment to show the result, then close the room
-    this.clock.setTimeout(() => this.disconnect(), 15000);
+    this.clock.setTimeout(() => this.disconnect(), RESULT_LINGER_MS);
   }
 
-  doTransaction(playerId, transaction) {
-    const delta = transaction === "ADD" ? this.ENTRY_FEE * this.rewardMultiplier : -this.ENTRY_FEE;
-    return user.findByIdAndUpdate(playerId, { $inc: { coins: delta } })
-      .then(() => console.log(`Coins ${transaction} for player ${playerId}`))
-      .catch((error) => console.error(`Error on ${transaction} for ${playerId}:`, error));
+  /** The match never started (a player did not show up): nobody wins, nobody pays. */
+  async cancelMatch(reason) {
+    if (this.settled) return;
+    this.settled = true;
+    this.phase = "over";
+    this.paused = false;
+    for (const seat of Object.values(this.seats)) this.clearGraceTimer(seat);
+
+    this.broadcast("match_cancelled", {
+      reason,
+      message: "Your opponent did not join in time. The match was cancelled and no coins were charged.",
+    });
+    try {
+      await services.settlement.cancel(this.gameId);
+    } catch (error) {
+      console.error(`[${this.roomId}] Error cancelling match:`, error);
+    }
+    await this.releasePlayers();
+    this.clock.setTimeout(() => this.disconnect(), CANCEL_LINGER_MS);
+  }
+
+  /** Players are free to queue again as soon as their match is over. */
+  async releasePlayers() {
+    try {
+      await activeMatches.clear(Object.values(this.seats).map((s) => s.email), this.roomId);
+    } catch (e) {
+      console.error(`[${this.roomId}] could not release players:`, e.message);
+    }
   }
 }
+
+/** Natural end of a match: more goals wins; equal goals is a draw. */
+function reasonWinner(_reason, scores) {
+  if (scores.host > scores.guest) return "host";
+  if (scores.guest > scores.host) return "guest";
+  return null;
+}
+
+const RESULT_MESSAGES = {
+  opponent_timeout: "Your opponent lost connection and did not return in time. You win by forfeit.",
+  abandoned: "Both players disconnected. The match was abandoned and no coins were charged.",
+};
