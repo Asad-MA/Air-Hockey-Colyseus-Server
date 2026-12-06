@@ -13,7 +13,6 @@ import { matchMaker } from "colyseus";
  */
 import { GameRoom } from "./rooms/gameRoom.js";
 import { LobbyRoom } from "./rooms/lobbyRoom.js";
-import { ChallengeRoom } from "./rooms/challengeRoom.js";
 import { MatchMakingRoom } from "./rooms/matchmakingQueue.js";
 
 import { AuthorativeRoom } from "./rooms/authrativeRoom.js";
@@ -31,7 +30,6 @@ export default config({
         gameServer.define('LOBBY', LobbyRoom);
         gameServer.define('GAME', GameRoom);
         gameServer.define('AUTHENTICATED_GAME', AuthorativeRoom)
-        gameServer.define('CHALLENGE', ChallengeRoom);
         gameServer.define('MATCH_MAKING_QUEUE', MatchMakingRoom);
 
 

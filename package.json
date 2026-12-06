@@ -23,6 +23,7 @@
   "devDependencies": {
     "@colyseus/loadtest": "^0.16.0",
     "@colyseus/testing": "^0.16.0",
+    "colyseus.js": "^0.16.22",
     "mocha": "^10.2.0",
     "rimraf": "^5.0.0"
   },

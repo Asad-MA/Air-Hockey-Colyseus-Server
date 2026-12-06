@@ -16,24 +16,22 @@ export class LobbyRoom extends Room {
         await subscriber.connect();
 
         await subscriber.subscribe('challenge_accepted', async (message) => {
-            // Handle the incoming notification message
-            console.log('📨 Challenge Accepted:', message);
+            try {
+                const data = JSON.parse(message);
+                console.log('📨 Challenge Accepted:', data);
 
-            // Create Challenge Room
-            const room = await matchMaker.createRoom('CHALLENGE', { name: 'CHALLENGE ROOM' });
+                // Same server-authoritative room as online matchmaking, reserved for exactly these two players.
+                const room = await matchMaker.createRoom('AUTHENTICATED_GAME', {
+                    gameType: 'challenge',
+                    expected: [{ email: data.challenger }, { email: data.accepter }],
+                });
+                console.log('CHALLENGE GAME ROOM IS CREATED: ', room.roomId);
 
-            console.log('CHALLENGE ROOM IS CREATED: ', room.roomId);
-
-            // Your logic to process the message, e.g., parse and act
-            const data = JSON.parse(message);
-
-            this.sendRoomIdToPlayerByEmail(data.challenger, room.roomId);
-            this.sendRoomIdToPlayerByEmail(data.accepter, room.roomId);
-
-            // Example: create challenge room or log details
-            if (data.type === 'challenge') {
-                console.log(`Received challenge for: ${data.targetEmail}`);
-                // TODO: send roomId to player via LobbyRoom, etc.
+                this.sendRoomIdToPlayerByEmail(data.challenger, room.roomId);
+                this.sendRoomIdToPlayerByEmail(data.accepter, room.roomId);
+            } catch (err) {
+                // never let a bad message / failed room creation take the process down
+                console.error('Could not handle challenge_accepted:', err);
             }
         });
 

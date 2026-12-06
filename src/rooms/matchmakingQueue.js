@@ -1,125 +1,175 @@
-import { Room, matchMaker } from "@colyseus/core";
-import { LobbyState, Player } from "./schema/lobbySchema.js";
-import { auth, JWT } from "@colyseus/auth";
-import { StateView } from "@colyseus/schema";
-import user from "../models/user.js";
+import { Room, matchMaker, ServerError } from "@colyseus/core";
+import { JWT } from "@colyseus/auth";
+import { LobbyState } from "./schema/lobbySchema.js";
+import { MATCH_CONFIG } from "../config/matchConfig.js";
+import { services } from "../services/matchSettlement.js";
+import { activeMatches } from "../services/activeMatches.js";
 
+/** Stable, machine-readable errors for the client (never retry these automatically). */
+export const QUEUE_ERROR = Object.freeze({
+  USER_NOT_FOUND: "USER_NOT_FOUND",
+  INSUFFICIENT_COINS: "INSUFFICIENT_COINS",
+  ALREADY_QUEUED: "ALREADY_QUEUED",
+});
+
+const DEFAULT_ENTRY_FEE = 200;
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+/**
+ * First-come-first-served matchmaking queue (SRS: "pair players ... first-come, first-served",
+ * "display a message when no opponents are available").
+ *
+ * Guarantees:
+ *  - a player is in the queue at most once (second tab replaces the first),
+ *  - a player who already has a live match is sent back to it instead of queueing again,
+ *  - pairing is serialised (no double-pairing under concurrent joins),
+ *  - players are only paired if they are still connected, and are removed from the queue the moment they are paired,
+ *  - if the game room cannot be created the players stay queued and it is retried; they are never silently dropped.
+ */
 export class MatchMakingRoom extends Room {
-    maxClients = 100;
-    state = new LobbyState();
-    ENTRY_FEE = 200; // Example entry fee for the game
+  maxClients = 100;
 
-    //Authenticate
-    static async onAuth(client, options, context) {
-        const authData = await JWT.verify(context.token);
+  static async onAuth(token, options, context) {
+    return JWT.verify(context.token);
+  }
 
-       
+  onCreate() {
+    this.state = new LobbyState();
+    this.queue = [];            // [{ client, email, userId, name, since }]
+    this.pairing = false;       // mutex for tryPair()
+    this.repair = false;        // a pairing request arrived while pairing: run once more
 
-        //console.log("userData" , userData);
-        return authData; // Return the auth data to be used in onJoin
+    this.onMessage("ping", (client, data) => client.send("pong", data));
+    // `hello` = "my listeners are registered". Nothing is pushed to a client before that, because messages
+    // that arrive before the client attached its handlers are silently dropped (a lost `match_found` = stuck player).
+    this.onMessage("hello", (client) => this.onHello(client));
+
+    this.clock.setInterval(() => this.tick(), MATCH_CONFIG.QUEUE_STATUS_INTERVAL_MS);
+  }
+
+  async onJoin(client, options, auth) {
+    const email = String(auth.email).toLowerCase();
+
+    // 2) Eligibility. Throwing rejects the join, so the client gets a real error (not a silent "joined" room).
+    const coins = await services.settlement.getCoins(auth.userId);
+    if (coins === null) throw new ServerError(4002, QUEUE_ERROR.USER_NOT_FOUND);
+    const settings = await services.settlement.loadSettings();
+    const entryFee = settings?.entryFee ?? DEFAULT_ENTRY_FEE;
+    if (coins < entryFee) throw new ServerError(4002, QUEUE_ERROR.INSUFFICIENT_COINS);
+
+    // 3) One queue entry per player: a second tab / retry replaces the stale one.
+    const stale = this.queue.find((q) => q.email === email);
+    if (stale) {
+      this.removeFromQueue(stale.client);
+      stale.client.send("queue_replaced", {});
+      stale.client.leave();
     }
 
+    this.queue.push({ client, email, userId: auth.userId, name: auth.name, auth, since: Date.now(), ready: false });
+  }
 
-    // Keeps the player record
-    // Also implements the way where a user joins the room only once
+  async onHello(client) {
+    const entry = this.queue.find((q) => q.client === client);
+    if (!entry) return;
 
+    // Already in a live match (e.g. refreshed the lobby)? Take them back to it instead of starting another one.
+    const liveRoom = await activeMatches.get(entry.email);
+    if (liveRoom) {
+      this.removeFromQueue(client);
+      client.send("match_found", liveRoom);
+      this.clock.setTimeout(() => client.leave(), 5000);
+      return;
+    }
 
-    onCreate(options) {
-        //console.log(options);
-        this.onMessage("type", (client, message) => {
+    entry.ready = true;
+    client.send("Player_Data", entry.auth);
+    client.send("queue_status", this.statusFor(client));
+    await this.tryPair();
+  }
 
-            // this.broadcast("type" ,message , {except: client} )
-            //
-            // handle "type" message.
-            //
+  onLeave(client) {
+    this.removeFromQueue(client);
+  }
+
+  /* ───────────────────────── pairing ───────────────────────── */
+
+  async tryPair() {
+    if (this.pairing) { this.repair = true; return; }
+    this.pairing = true;
+    try {
+      do {
+        this.repair = false;
+        while (true) {
+          // never pair with someone who is already gone, or who is not listening yet
+          this.queue = this.queue.filter((q) => this.clients.includes(q.client));
+          const candidates = this.queue.filter((q) => q.ready);
+          if (candidates.length < 2) break;
+
+          const [a, b] = candidates;
+          const roomId = await this.createGameRoom(a, b);
+          if (!roomId) return;                      // creation failed: both stay queued, next tick retries
+
+          this.queue = this.queue.filter((q) => q !== a && q !== b);
+          for (const p of [a, b]) {
+            p.client.send("match_found", roomId);
+            // The client leaves by itself; this is only the safety net so nobody lingers in the queue.
+            this.clock.setTimeout(() => p.client.leave(), 5000);
+          }
+        }
+      } while (this.repair);
+    } finally {
+      this.pairing = false;
+    }
+  }
+
+  /** Creates the game room for exactly these two players, with retries. Returns the roomId or null. */
+  async createGameRoom(a, b) {
+    for (let attempt = 1; attempt <= MATCH_CONFIG.CREATE_ROOM_RETRIES; attempt++) {
+      try {
+        const room = await matchMaker.createRoom("AUTHENTICATED_GAME", {
+          gameType: "online",
+          expected: [
+            { email: a.email, userId: a.userId, name: a.name },
+            { email: b.email, userId: b.userId, name: b.name },
+          ],
         });
-
-        this.onMessage('ping', (client, data) => {
-
-            client.send('pong', data);
-        });
-
+        return room.roomId;
+      } catch (err) {
+        console.error(`[matchmaking] createRoom attempt ${attempt} failed:`, err.message);
+        if (attempt < MATCH_CONFIG.CREATE_ROOM_RETRIES) await sleep(200 * 2 ** (attempt - 1));
+      }
     }
+    return null;
+  }
 
-    delay(ms) {
-        return new Promise(resolve => setTimeout(resolve, ms));
+  /* ───────────────────────── queue upkeep ───────────────────────── */
+
+  tick() {
+    const now = Date.now();
+    for (const entry of [...this.queue]) {
+      if (now - entry.since >= MATCH_CONFIG.QUEUE_MAX_WAIT_MS) {
+        // SRS: display a message when no opponents are available
+        entry.client.send("no_opponents", { waitedMs: now - entry.since });
+        this.removeFromQueue(entry.client);
+        entry.client.leave();
+      } else {
+        if (entry.ready) entry.client.send("queue_status", this.statusFor(entry.client));
+      }
     }
+    if (this.queue.filter((q) => q.ready).length >= 2) this.tryPair();   // retry after a failed room creation
+  }
 
-    async onJoin(client, options, auth) {
+  statusFor(client) {
+    const i = this.queue.findIndex((q) => q.client === client);
+    return {
+      position: i + 1,
+      waiting: this.queue.length,
+      waitedMs: i >= 0 ? Date.now() - this.queue[i].since : 0,
+      maxWaitMs: MATCH_CONFIG.QUEUE_MAX_WAIT_MS,
+    };
+  }
 
-        console.log("Player joined the MatchMaking Room: ", auth.userId);
-        // check if the player have sufficient coins to participate in the game
-        const userData = await user.findOne({ _id: auth.userId });
-        if (!userData) {
-            console.log(`User with ID ${auth.userId} not found.`);
-            client.send("error", 'User not found');
-            // client.leave(1000);
-            return;
-            // throw new Error('User not found')
-        }
-
-        if (userData.coins < this.ENTRY_FEE) {
-            console.log(`User with ID ${auth.userId} has insufficient coins.`);
-            // client.send("error", 'Insufficient coins to join the room');
-            throw new Error('Insufficient coins to participate in the game. Collect daily rewards or play more games to earn coins.');
-            
-        }
-
-        for (let [sessionId, player] of this.state.p.entries()) {
-            if (player.email === auth.email) {
-                console.log(`Player with email ${auth.email} is already in the room.`);
-                client.send("error", 'You are already in the room');
-                client.leave(1000);
-                return;
-            }
-        }
-
-
-
-        console.log(Player);
-        const player = new Player();
-        player.name = auth.name;
-        player.id = client.sessionId;
-        player.email = auth.email;
-        player.client = client;
-        this.state.p.set(client.sessionId, player);
-
-        client.send("Player_Data", auth);
-
-        console.log(this.state.p.size);
-
-        console.log(client.sessionId, "joined!");
-        if (this.state.p.size > 1) {
-            console.log("Creating a new room");
-            const room = await matchMaker.createRoom('AUTHENTICATED_GAME', { name: 'GAME ROOM' });
-
-            console.log('GAME ROOM IS CREATED: ', room.roomId);
-
-            const player1 = this.state.p.entries().next().value[1].client;
-            const player2 = player.client;
-
-            // console.log("Player1: " , player1);
-            // console.log("Player2: " , player2);
-
-            player1.send("match_found", room.roomId);
-            player2.send("match_found", room.roomId);
-
-        }
-    }
-
-
-
-    onLeave(client, consented) {
-        console.log(client.sessionId, "left the Lobby Room!");
-        if (this.state.p.has(client.sessionId))
-            this.state.p.delete(client.sessionId);
-    }
-
-    onDispose() {
-        console.log("room", this.roomId, "disposing...");
-    }
-
-
-
-
+  removeFromQueue(client) {
+    this.queue = this.queue.filter((q) => q.client !== client);
+  }
 }
