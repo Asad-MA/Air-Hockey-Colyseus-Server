@@ -54,7 +54,10 @@ const round1 = (n) => Math.round(n * 100) / 100;
  *  The decision logic itself is the pure `evaluateSeats()` in game/disconnectPolicy.js.
  */
 export class AuthorativeRoom extends BaseRoom {
-  maxClients = 2;
+  // Two players, but Colyseus must not lock the room while a half-dead old socket still occupies a seat:
+  // the allow-list in onJoin() (not the client cap) decides who may enter, and a new connection of a
+  // seat's owner replaces the old one.
+  maxClients = 4;
   autoDispose = false;       // the room decides when it is over (finish / cancel), never "everyone dropped for a second"
 
   gameId = null;

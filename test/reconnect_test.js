@@ -171,10 +171,8 @@ describe("matchmaking + reconnection (real Colyseus server, fake persistence)", 
   it("game room only accepts its two players", async () => {
     const [a, b, eve] = await makePlayers("a", "b", "eve");
     const room = await startMatch(a, b);
-    // a full room is locked by Colyseus itself; either way a stranger can never get in
-    await assert.rejects(() => eve.join(room.roomId), (e) => /locked/.test(e.message) || e.message === JOIN_ERROR.NOT_A_PARTICIPANT);
-    // and while a seat is free (player dropped) the allow-list is what keeps strangers out
-    a.drop(); await sleep(50);
+    await assert.rejects(() => eve.join(room.roomId), (e) => e.message === JOIN_ERROR.NOT_A_PARTICIPANT);
+    a.drop(); await sleep(50);                 // also while a seat is free
     await assert.rejects(() => eve.join(room.roomId), (e) => e.message === JOIN_ERROR.NOT_A_PARTICIPANT);
   });
 
@@ -226,6 +224,19 @@ describe("matchmaking + reconnection (real Colyseus server, fake persistence)", 
     await b.waitFor("game_start", { after: sinceB });          // fresh countdown for both
     assert.strictEqual(room.paused, false);
     assert.strictEqual(room.phase, "countdown");
+  });
+
+  it("a new connection of the same player replaces a half-dead old one (no 'room is locked')", async () => {
+    const [a, b] = await makePlayers("a", "b");
+    const room = await startMatch(a, b);
+    await sleep(3100);
+    const sinceB = b.mark();
+    const second = new Player("a", url); await second.login();
+    await second.join(room.roomId); second.autoplay();        // old socket of "a" is still open
+    await second.waitFor("rejoin");
+    await b.waitFor("game_resumed", { after: sinceB });
+    assert.strictEqual(room.seats.host.client.sessionId, second.room.sessionId);
+    assert.strictEqual(fake.settled.length, 0);
   });
 
   it("an explicit leave is handled exactly like a drop (pause + grace)", async () => {
