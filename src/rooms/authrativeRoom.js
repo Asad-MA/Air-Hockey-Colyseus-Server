@@ -604,6 +604,9 @@ export class AuthorativeRoom extends BaseRoom {
       reason,
       scores: { [host.name]: goals.host, [guest.name]: goals.guest },
       winner: winnerSeat ? winnerSeat.name : "Draw",
+      // side-keyed, because player names are not unique
+      winnerSide: winnerSide || null,
+      goals,
       message: RESULT_MESSAGES[reason] || null,
       // what the screens show: winner +reward, loser -entryFee (nothing moves without a winner)
       entryFee: this.ENTRY_FEE,

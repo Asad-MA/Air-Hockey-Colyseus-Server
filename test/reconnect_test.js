@@ -280,6 +280,8 @@ describe("matchmaking + reconnection (real Colyseus server, fake persistence)", 
     assert.strictEqual(over.reason, "opponent_timeout");
     assert.strictEqual(over.winner, "b");
     assert.ok(over.message);
+    assert.strictEqual(over.winnerSide, "guest");
+    assert.deepStrictEqual(over.goals, { host: 0, guest: 0 });
     assert.strictEqual(over.entryFee, 200);
     assert.strictEqual(over.reward, 400, "winner reward = entryFee x multiplier, as settled");
     await sleep(50);
