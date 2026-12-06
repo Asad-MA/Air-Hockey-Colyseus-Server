@@ -217,6 +217,11 @@ export class AuthorativeRoom extends BaseRoom {
     this.applyOutcome(evaluateSeats(this.seats, { started: this.isLive() }));
   }
 
+  /** What is at stake, exactly as settlement will apply it: the winner receives `reward`, the loser pays `entryFee`. */
+  stake() {
+    return { entryFee: this.ENTRY_FEE, reward: this.ENTRY_FEE * this.rewardMultiplier };
+  }
+
   /** Everything a (re)joined client needs to know, sent when it says `hello`. Safe to repeat. */
   sendWelcome(client) {
     const side = this.sideOf.get(client.sessionId);
@@ -224,13 +229,13 @@ export class AuthorativeRoom extends BaseRoom {
     const seat = this.seats[side];
     const other = this.seats[OTHER_SIDE[side]];
 
-    client.send("pre_player_join", { name: seat.name, isHost: seat.side === "host" });
+    client.send("pre_player_join", { name: seat.name, isHost: seat.side === "host", stake: this.stake() });
 
     // Both players known -> everyone learns who the opponent is (the client answers with `ready`).
     if (other.everJoined) {
-      client.send("player_join", { name: other.name, isHost: other.side === "host" });
+      client.send("player_join", { name: other.name, isHost: other.side === "host", stake: this.stake() });
       if (other.connected && other.client) {
-        other.client.send("player_join", { name: seat.name, isHost: seat.side === "host" });
+        other.client.send("player_join", { name: seat.name, isHost: seat.side === "host", stake: this.stake() });
       }
     }
 
@@ -600,6 +605,9 @@ export class AuthorativeRoom extends BaseRoom {
       scores: { [host.name]: goals.host, [guest.name]: goals.guest },
       winner: winnerSeat ? winnerSeat.name : "Draw",
       message: RESULT_MESSAGES[reason] || null,
+      // what the screens show: winner +reward, loser -entryFee (nothing moves without a winner)
+      entryFee: this.ENTRY_FEE,
+      reward: moneyMoves ? this.ENTRY_FEE * this.rewardMultiplier : 0,
     };
     // Players hear the result first; bookkeeping must never delay or block that.
     this.broadcast("game_over", this.result);
