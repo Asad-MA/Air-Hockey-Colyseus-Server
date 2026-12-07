@@ -128,6 +128,13 @@ describe("matchmaking + reconnection (real Colyseus server, fake persistence)", 
     assert.strictEqual(matchMaker.getLocalRoomById(ids[2]).seats.host.email, "c@test.dev");
   });
 
+  it("tells both players what is at stake when the opponent is known", async () => {
+    const [a, b] = await makePlayers("a", "b");
+    await startMatch(a, b);
+    assert.deepStrictEqual(a.last("player_join").stake, { entryFee: 200, reward: 400 });
+    assert.deepStrictEqual(b.last("player_join").stake, { entryFee: 200, reward: 400 });
+  });
+
   it("a third player waits instead of being paired with an already matched player", async () => {
     const [a, b, c] = await makePlayers("a", "b", "c");
     await a.queue(); await b.queue();
@@ -273,6 +280,10 @@ describe("matchmaking + reconnection (real Colyseus server, fake persistence)", 
     assert.strictEqual(over.reason, "opponent_timeout");
     assert.strictEqual(over.winner, "b");
     assert.ok(over.message);
+    assert.strictEqual(over.winnerSide, "guest");
+    assert.deepStrictEqual(over.goals, { host: 0, guest: 0 });
+    assert.strictEqual(over.entryFee, 200);
+    assert.strictEqual(over.reward, 400, "winner reward = entryFee x multiplier, as settled");
     await sleep(50);
     assert.strictEqual(fake.settled.length, 1);
     assert.strictEqual(fake.settled[0].winnerSide, "guest");
