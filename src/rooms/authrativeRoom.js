@@ -3,6 +3,7 @@ import { LobbyState, Player } from "./schema/lobbySchema.js";
 import { BaseRoom } from "./baseRoom.js";
 
 import { AirHockeyPhysics, PHYSICS_VERSION, TABLE } from "../game/airHockeyPhysics.js";
+import { createArcadeEngine } from "../game/arcadeEngine.js";
 import { evaluateSeats, missingSides, OTHER_SIDE } from "../game/disconnectPolicy.js";
 import { MATCH_CONFIG } from "../config/matchConfig.js";
 import { services } from "../services/matchSettlement.js";
@@ -100,10 +101,11 @@ export class AuthorativeRoom extends BaseRoom {
     this.resumeTimer = null;
     this.startedAt = null;
 
+    // Arcade Physics world (yandeu/arcade-physics) owned by this match; the client runs the same table on Phaser Arcade.
     this.sim = new AirHockeyPhysics({
       ...(this.puckMaxSpeed ? { puckMaxSpeed: this.puckMaxSpeed } : {}),
       ...(typeof this.puckDrag === "number" ? { puckDrag: this.puckDrag } : {}),
-    });
+    }, await createArcadeEngine({ width: TABLE.W, height: TABLE.H }));
 
     // `hello` = "my listeners are registered, tell me where we are". Sending state from onJoin would race the
     // client attaching its handlers (messages that arrive earlier are silently dropped), so we answer on request.
@@ -382,6 +384,7 @@ export class AuthorativeRoom extends BaseRoom {
   }
 
   onDispose() {
+    this.sim?.destroy();
     for (const seat of Object.values(this.seats || {})) this.clearGraceTimer(seat);
     if (this.seats) {
       activeMatches.clear(Object.values(this.seats).map((s) => s.email), this.roomId).catch(() => {});
@@ -547,7 +550,8 @@ export class AuthorativeRoom extends BaseRoom {
   }
 
   sendSnapshots(now) {
-    const { puck, paddles } = this.sim;
+    const { puck, host, guest } = this.sim.getState();
+    const paddles = { host, guest };
     const events = this.sim.drainEvents().filter((e) => {
       if (now - this.lastHitAt[e.k] < HIT_EVENT_MIN_GAP_MS) return false;
       this.lastHitAt[e.k] = now;
