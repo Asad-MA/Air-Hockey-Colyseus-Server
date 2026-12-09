@@ -11,7 +11,7 @@
   "scripts": {
     "start": "node src/index.js",
     "loadtest": "node loadtest/example.js --room my_room --numClients 2",
-    "test": "mocha test/**_test.js --exit --timeout 15000",
+    "test": "node --test test/",
     "build": "exit 0"
   },
   "author": "",
@@ -37,7 +37,7 @@
     "@colyseus/schema": "^3.0.0",
     "@colyseus/tools": "^0.16.0",
     "@colyseus/ws-transport": "^0.16.0",
-    "arcade-physics": "^0.1.0",
+    "arcade-physics": "^0.2.1",
     "axios": "^1.8.4",
     "colyseus": "^0.16.0",
     "cors": "^2.8.6",
