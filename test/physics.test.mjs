@@ -130,3 +130,13 @@ test("loadState / getState round trip", async () => {
   const r = sim.getState();
   for (const k of ["puck", "host", "guest"]) for (const c of ["x", "y", "vx", "vy"]) assert.ok(Math.abs(r[k][c] - st[k][c]) < 1e-9, `${k}.${c}`);
 });
+
+test("behaviour is the same at any tick rate (bounce, momentum, drag)", async () => {
+  for (const hz of [20, 30, 60, 120, 240]) {
+    const dt = 1 / hz;
+    const sim = await make({ puckDrag: 0.15 });
+    sim.loadState({ puck: { x: 150, y: 450, vx: -400, vy: 0 }, host: sim.getState().host, guest: sim.getState().guest });
+    for (let i = 0; i < hz * 0.5; i++) sim.step(dt);
+    assert.ok(sim.puck.vx > 0 && Math.abs(sim.puck.vx - 400 * 0.93 * Math.exp(-0.15 * 0.3)) < 25, `${hz}Hz vx ${sim.puck.vx}`);
+  }
+});

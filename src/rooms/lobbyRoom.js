@@ -57,12 +57,12 @@ export class LobbyRoom extends Room {
     }
 
     onJoin(client, options, auth) {
-        // Prevent duplicate connections for same email
-        const existing = Array.from(this.state.p.values()).find(p => p.email === auth.email);
-        if (existing) {
-            client.send("error", "Already connected.");
-            client.leave(1000);
-            return;
+        // One lobby connection per account. A page reload opens the new connection BEFORE the server has noticed the
+        // old one is gone, so the newest connection wins and the stale one is dropped (never the other way round).
+        for (const [sessionId, old] of Array.from(this.state.p.entries())) {
+            if (old.email !== auth.email) continue;
+            this.state.p.delete(sessionId);
+            try { old.client.leave(4001); } catch { /* already closed */ }
         }
 
         const player = new Player();
