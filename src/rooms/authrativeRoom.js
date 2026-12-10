@@ -6,12 +6,11 @@ import { AirHockeyPhysics, PHYSICS_VERSION, TABLE } from "../game/airHockeyPhysi
 import { createArcadeEngine } from "../game/arcadeEngine.js";
 import { evaluateSeats, missingSides, OTHER_SIDE } from "../game/disconnectPolicy.js";
 import { MATCH_CONFIG } from "../config/matchConfig.js";
+import { resolveSettings } from "../config/gameSettings.js";
 import { services } from "../services/matchSettlement.js";
 import { activeMatches } from "../services/activeMatches.js";
 
-const SIM_HZ = 60;
-const STEP = 1 / SIM_HZ;
-const MAX_INPUT_QUEUE = 4;         // inputs are consumed 1 per tick; if a client gets this far ahead, skip to newest
+const MAX_INPUT_MS = 70;           // inputs are consumed 1 per tick; if a client gets this far ahead (in time), skip to newest
 const COUNTDOWN_MS = 3000;
 const GOAL_PAUSE_MS = 2000;
 const LOAD_TIMEOUT_MS = 15000;
@@ -102,10 +101,13 @@ export class AuthorativeRoom extends BaseRoom {
     this.startedAt = null;
 
     // Arcade Physics world (yandeu/arcade-physics) owned by this match; the client runs the same table on Phaser Arcade.
-    this.sim = new AirHockeyPhysics({
-      ...(this.puckMaxSpeed ? { puckMaxSpeed: this.puckMaxSpeed } : {}),
-      ...(typeof this.puckDrag === "number" ? { puckDrag: this.puckDrag } : {}),
-    }, await createArcadeEngine({ width: TABLE.W, height: TABLE.H }));
+    // Tick rate, physics and sound come from src/config/gameSettings.js (+ the admin panel's puck values).
+    this.settings = resolveSettings({ puckMaxSpeed: this.puckMaxSpeed, puckDrag: this.puckDrag });
+    this.tickRate = this.settings.tickRate;
+    this.STEP = 1 / this.tickRate;
+    console.log(`[${this.roomId}] tickRate=${this.tickRate}Hz physics=${JSON.stringify(this.settings.physics)}` +
+      (this.settings.adminApplied.length ? ` (admin panel: ${this.settings.adminApplied.join(", ")})` : ""));
+    this.sim = new AirHockeyPhysics(this.settings.physics, await createArcadeEngine({ width: TABLE.W, height: TABLE.H }));
 
     // `hello` = "my listeners are registered, tell me where we are". Sending state from onJoin would race the
     // client attaching its handlers (messages that arrive earlier are silently dropped), so we answer on request.
@@ -115,7 +117,7 @@ export class AuthorativeRoom extends BaseRoom {
     this.onMessage("input", (client, data) => this.onInput(client, data));
     this.onMessage("ping", (client, t) => client.send("pong", t));
 
-    this.setSimulationInterval((deltaMs) => this.update(deltaMs), 1000 / SIM_HZ);
+    this.setSimulationInterval((deltaMs) => this.update(deltaMs), 1000 / this.tickRate);
 
     await activeMatches.set(expected.map((p) => p.email), this.roomId);
 
@@ -161,6 +163,11 @@ export class AuthorativeRoom extends BaseRoom {
   }
 
   /* ───────────────────────── helpers ───────────────────────── */
+
+  /** What the client needs to simulate exactly like the server: physics, tick rate and the sound options. */
+  physicsPayload() {
+    return { version: PHYSICS_VERSION, cfg: this.sim.cfg, tickRate: this.tickRate, audio: this.settings.audio };
+  }
 
   isLive() {
     return this.phase === "countdown" || this.phase === "playing" || this.phase === "goal";
@@ -252,7 +259,7 @@ export class AuthorativeRoom extends BaseRoom {
       phase: this.phase,
       epoch: this.epoch,
       paused: this.paused,
-      physics: { version: PHYSICS_VERSION, cfg: this.sim.cfg },
+      physics: this.physicsPayload(),
       scores: this.scoresFor(seat.side),
       remaining: this.phase === "playing" || this.phase === "goal" ? Math.max(0, this.matchEnd - (this.paused ? this.pausedAt : now)) : null,
     });
@@ -449,7 +456,7 @@ export class AuthorativeRoom extends BaseRoom {
       countdown: COUNTDOWN_MS,
       epoch: this.epoch,
       // the client builds its prediction sim from exactly these parameters
-      physics: { version: PHYSICS_VERSION, cfg: this.sim.cfg },
+      physics: this.physicsPayload(),
     });
   }
 
@@ -481,7 +488,7 @@ export class AuthorativeRoom extends BaseRoom {
     for (const side of ["host", "guest"]) {
       const q = this.inputQueues[side];
       if (!q.length) continue;
-      if (q.length > MAX_INPUT_QUEUE) q.splice(0, q.length - 1);
+      if (q.length > Math.max(4, Math.ceil(this.tickRate * MAX_INPUT_MS / 1000))) q.splice(0, q.length - 1);
       const inp = q.shift();
       this.sim.setPaddleTarget(side, inp.x, inp.y);
       this.lastAck[side] = inp.seq;
@@ -511,15 +518,15 @@ export class AuthorativeRoom extends BaseRoom {
     }
 
     const active = this.phase === "countdown" || this.phase === "playing" || this.phase === "goal";
-    while (active && this.acc >= STEP) {
-      this.acc -= STEP;
+    while (active && this.acc >= this.STEP) {
+      this.acc -= this.STEP;
       this.tick++;
       this.consumeInputs();
       if (this.phase === "playing") {
-        const scorer = this.sim.step(STEP);
+        const scorer = this.sim.step(this.STEP);
         if (scorer) { this.onGoal(scorer, now); break; }
       } else {
-        this.sim.stepPaddles(STEP); // countdown / goal pause: paddles keep moving, puck stays
+        this.sim.stepPaddles(this.STEP); // countdown / goal pause: paddles keep moving, puck stays
       }
       this.sendSnapshots(now);
     }
