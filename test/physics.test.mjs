@@ -67,7 +67,7 @@ test("a fast puck never tunnels through a paddle or a wall", async () => {
 test("a fast paddle swing cannot pass through the puck", async () => {
   const sim = await make({ puckDrag: 0 });
   sim.loadState({ puck: { x: 253, y: 600, vx: 0, vy: 0 }, host: { x: 253, y: 760, vx: 0, vy: 0 }, guest: sim.getState().guest });
-  sim.setPaddleTarget("host", 253, 520);       // 240 units in one tick (paddle speed cap = 2500 u/s -> 41 per tick)
+  sim.setPaddleTarget("host", 253, 520);       // 240 units requested in one tick (paddle speed cap = 8000 u/s -> 133 per tick)
   for (let i = 0; i < 12; i++) sim.step(DT);
   assert.ok(sim.puck.vy < -100, "puck was hit");
   assert.ok(sim.puck.y < sim.getState().host.y + 1 || sim.puck.y < 600, "puck is not behind the paddle");
@@ -139,4 +139,58 @@ test("behaviour is the same at any tick rate (bounce, momentum, drag)", async ()
     for (let i = 0; i < hz * 0.5; i++) sim.step(dt);
     assert.ok(sim.puck.vx > 0 && Math.abs(sim.puck.vx - 400 * 0.93 * Math.exp(-0.15 * 0.3)) < 25, `${hz}Hz vx ${sim.puck.vx}`);
   }
+});
+
+/* ───────────── containment guard (PHYSICS_VERSION 5): the puck can never leave the table ───────────── */
+
+const insideTable = (p) => {
+  const inMouth = p.x > MOUTH_L && p.x < MOUTH_R;
+  const R = TABLE.PUCK_R;
+  return p.x >= TABLE.WALL + R - 0.5 && p.x <= TABLE.W - TABLE.WALL - R + 0.5
+    && (inMouth || (p.y >= TABLE.WALL + R - 0.5 && p.y <= TABLE.H - TABLE.WALL - R + 0.5));
+};
+
+test("a paddle pressing the puck into a side wall cannot push it through (regression: puck left the table)", async () => {
+  for (const [wallX, targetX, side] of [[TABLE.WALL + TABLE.PUCK_R, 0, "host"], [TABLE.W - TABLE.WALL - TABLE.PUCK_R, TABLE.W, "host"]]) {
+    const sim = await make({ puckDrag: 0 });
+    const inward = wallX < TABLE.W / 2 ? 1 : -1;
+    sim.loadState({ puck: { x: wallX, y: 600, vx: 0, vy: 0 }, host: { x: wallX + inward * 60, y: 600, vx: 0, vy: 0 }, guest: sim.getState().guest });
+    for (let i = 0; i < 120; i++) {
+      sim.setPaddleTarget(side, targetX, 600);   // keep shoving towards the wall
+      sim.step(DT);
+      assert.ok(insideTable(sim.puck), `tick ${i}: puck at ${sim.puck.x},${sim.puck.y}`);
+    }
+  }
+});
+
+test("hard flicks and forged teleports never put the puck outside the table", async () => {
+  let seed = 7; const rnd = () => (seed = (seed * 1664525 + 1013904223) >>> 0) / 4294967296;
+  const sim = await make();
+  for (let i = 0; i < 60 * 60; i++) {
+    const p = sim.puck;
+    sim.setPaddleTarget("host", p.x + (rnd() - 0.5) * 60, p.y + rnd() * 40);
+    sim.setPaddleTarget("guest", rnd() < 0.2 ? rnd() * TABLE.W : p.x, rnd() < 0.2 ? rnd() * TABLE.H : p.y - rnd() * 40);
+    if (sim.step(DT)) sim.reset();
+    assert.ok(insideTable(sim.puck), `tick ${i}: puck at ${sim.puck.x},${sim.puck.y}`);
+  }
+});
+
+test("the published puck velocity never exceeds puckMaxSpeed", async () => {
+  const sim = await make({ puckMaxSpeed: 900 });
+  sim.loadState({ puck: { x: 253, y: 600, vx: 0, vy: 0 }, host: { x: 253, y: 700, vx: 0, vy: 0 }, guest: sim.getState().guest });
+  for (let i = 0; i < 30; i++) { sim.setPaddleTarget("host", 253, 700 - i * 40); sim.step(DT); assert.ok(sp(sim.puck) <= 900 + 1e-6, `speed ${sp(sim.puck)}`); }
+});
+
+test("a paddle follows the pointer through a hard mouse flick without trailing it", async () => {
+  const sim = await make();
+  // 5000 units/s for 80 ms = 400 units of travel: a fast but ordinary flick
+  let x = 60;
+  let worst = 0;
+  for (let i = 0; i < 5; i++) {
+    x += 5000 * DT;
+    sim.setPaddleTarget("host", x, 800);
+    sim.step(DT);
+    worst = Math.max(worst, Math.abs(sim.getState().host.x - Math.min(x, TABLE.W - TABLE.WALL - TABLE.PADDLE_R)));
+  }
+  assert.ok(worst < 0.5, `paddle trailed the pointer by ${worst} units`);
 });

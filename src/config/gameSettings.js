@@ -31,7 +31,8 @@ export const GAME_SETTINGS = {
    */
   physics: {
     puckMaxSpeed: 900,    // the puck can never move faster than this
-    paddleMaxSpeed: 2500, // cap on how fast a paddle may travel (also stops teleporting with forged input)
+    paddleMaxSpeed: 8000, // cap on how fast a paddle may travel (also stops teleporting with forged input).
+                          // Keep it above a hard mouse flick (4-6k units/s) or the paddle visibly lags the pointer.
     puckDrag: 0.15,       // air drag: the puck loses speed like exp(-puckDrag * seconds). 0 = ice without friction
     puckBounce: 0.93,     // bounciness for walls AND paddles: 1 = no energy lost, 0.8 = dead puck
     puckMass: 1,          // Arcade reflects the puck in the paddle's frame when the two masses are equal.
@@ -86,7 +87,7 @@ export function resolveSettings(admin = {}, source = GAME_SETTINGS, env = proces
   const p = source.physics || {};
   const physics = {
     puckMaxSpeed: num(p.puckMaxSpeed, 900, { min: 50, max: 5000 }),
-    paddleMaxSpeed: num(p.paddleMaxSpeed, 2500, { min: 100, max: 20000 }),
+    paddleMaxSpeed: num(p.paddleMaxSpeed, 8000, { min: 100, max: 20000 }),
     puckDrag: num(p.puckDrag, 0.15, { min: 0, max: 20 }),
     puckBounce: num(p.puckBounce, 0.93, { min: 0, max: 1.5 }),
     puckMass: num(p.puckMass, 1, { min: 0.01, max: 1000 }),
